@@ -1151,72 +1151,16 @@ def dehnen_nfwM200_errors(M200, z, cosmo_params, case, conc_override=None):
     tuple
         Best-fit parameters and 1σ uncertainties for the chosen profile.
     """
-    mass_perc_error = 1e-30
     rho_crit = rho_crit_z(z, cosmo_params, case)
     R200 = (3 * M200 / (4 * np.pi * 200.0 * rho_crit.value)) ** (1.0 / 3.0)
-
-    if conc_override is None:
-        conc = concentration_meta(M200, z, cosmo_params, case)
-    else:
-        conc = float(conc_override)
-
-    r_array_fit = np.arange(0.1, 3, 0.01)
-    den_params_guess = [1e15, 0.5, 0.5]
-
-    R200_uncertainty = (R200 / 3.0) * mass_perc_error
-    M200_deltaM200_plus = M200 + (M200 * mass_perc_error)
-    R200_deltaR200_plus = R200 + R200_uncertainty
-
-    # Keep concentration treatment consistent with the chosen central value
-    if conc_override is None:
-        c200_deltac200_plus = concentration_meta(M200_deltaM200_plus, z, cosmo_params, case)
-    else:
-        c200_deltac200_plus = float(conc_override)
-
-    end_r200, = np.where(
-        (r_array_fit < round(find_nearest(r_array_fit, R200), 2) + 0.001) &
-        (r_array_fit > round(find_nearest(r_array_fit, R200), 2) - 0.001)
-    )[0]
-
-    rho_den_params_array = scipy.optimize.curve_fit(
-        rho_dehnen,
-        r_array_fit[0:end_r200 + 1],
-        rho_nfw(r_array_fit[0:end_r200 + 1], M200, R200, conc),
-        p0=den_params_guess,
-        maxfev=20000
-    )
-
-    gamma = rho_den_params_array[0][2]
-    r_s = rho_den_params_array[0][1]
-    mass_0 = rho_den_params_array[0][0]
-
-    end_r200_plus, = np.where(
-        (r_array_fit < round(find_nearest(r_array_fit, R200_deltaR200_plus), 2) + 0.001) &
-        (r_array_fit > round(find_nearest(r_array_fit, R200_deltaR200_plus), 2) - 0.001)
-    )[0]
-
-    delta_plus_rho_den_params_array = scipy.optimize.curve_fit(
-        rho_dehnen,
-        r_array_fit[0:end_r200_plus + 1],
-        rho_nfw(
-            r_array_fit[0:end_r200_plus + 1],
-            M200_deltaM200_plus,
-            R200_deltaR200_plus,
-            c200_deltac200_plus
-        ),
-        p0=den_params_guess,
-        maxfev=20000
-    )
-
-    delta_plus_gamma = delta_plus_rho_den_params_array[0][2]
-    delta_plus_r_s = delta_plus_rho_den_params_array[0][1]
-    delta_plus_mass_0 = delta_plus_rho_den_params_array[0][0]
-
-    sigma_gamma = np.abs(gamma - delta_plus_gamma)
-    sigma_r_s = np.abs(r_s - delta_plus_r_s)
-    sigma_mass_0 = np.abs(mass_0 - delta_plus_mass_0)
-
-    return M200, R200, conc, mass_0, r_s, gamma, sigma_mass_0, sigma_r_s, sigma_gamma
+    conc = (concentration_meta(M200, z, cosmo_params, case)
+            if conc_override is None else float(conc_override))
+    r_fit = np.linspace(x_min, x_max, n_fit) * R200
+    p, _ = scipy.optimize.curve_fit(rho_dehnen, r_fit, rho_nfw(r_fit, M200, R200, conc),
+                                    p0=[M200, 0.25 * R200, 0.5], maxfev=20000)
+    mass_0, r_s, gamma = p
+    
+    return M200, R200, conc, mass_0, r_s, gamma, 0.0, 0.0, 0.0
 
 def rho_Dehnen_int(r,M, r_s, gamma):
     
