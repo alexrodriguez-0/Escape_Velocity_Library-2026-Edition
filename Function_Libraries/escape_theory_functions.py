@@ -1131,7 +1131,8 @@ def nfws_errors(M200, mass_perc_error, z,cosmo_params,case):
     return M200,R200, conc, rho_s_fit, sigma_rho_s, r_s_fit, sigma_r_s
 
 
-def dehnen_nfwM200_errors(M200, z, cosmo_params, case, conc_override=None):
+def dehnen_nfwM200_errors(M200, z, cosmo_params, case, conc_override=None,
+                          x_min=0.05, x_max=1.0, n_fit=96):
     """
     Fit profile parameters to match an M_200 NFW target and propagate uncertainties.
 
@@ -1159,7 +1160,7 @@ def dehnen_nfwM200_errors(M200, z, cosmo_params, case, conc_override=None):
     p, _ = scipy.optimize.curve_fit(rho_dehnen, r_fit, rho_nfw(r_fit, M200, R200, conc),
                                     p0=[M200, 0.25 * R200, 0.5], maxfev=20000)
     mass_0, r_s, gamma = p
-    
+                              
     return M200, R200, conc, mass_0, r_s, gamma, 0.0, 0.0, 0.0
 
 def rho_Dehnen_int(r,M, r_s, gamma):
