@@ -1,12 +1,12 @@
 # Escape Velocity Library — 2026 Edition
 
-Tools to infer **galaxy cluster masses** from spectroscopic radius–velocity phase-space using the **escape-velocity edge**. This repository is the 2026 update of the 2025 Escape Velocity Library and implements the updated escape-mass pipeline used in **Rodriguez et al. 2026a, in prep.**
+Tools to infer **galaxy-cluster masses** $M_{200}$ from the **escape-velocity edge** of the projected radius–velocity phase space. This repository holds the escape-mass pipeline used in **Rodriguez et al. 2026a (in prep.)**. Given the same inputs, it returns the paper's escape masses exactly (see [Validation](#validation)).
 
-The basic goal is to identify the boundary of the projected cluster phase-space, model that boundary as a down-sampled version of the three-dimensional escape-velocity profile, and infer the cluster mass by comparing the observed edge to a theoretical escape profile.
+The phase-space edge traces the escape speed of the cluster, suppressed because a finite number of galaxies rarely includes one moving at the escape speed. The pipeline measures the edge in radial bins, models it as the escape speed of the halo divided by a calibrated suppression factor $Z_v \ge 1$, and finds the $M_{200}$ whose edge matches.
 
-> **Please cite:** Rodriguez et al. 2026a, in prep.  
-> For the original weak-lensing/escape-velocity concordance analysis, please also cite:  
-> [Rodriguez & Miller (2025), *The Concordance of Weak Lensing and Escape-velocity Mass Estimates for Galaxy Clusters*, ApJ, 995, 213](https://iopscience.iop.org/article/10.3847/1538-4357/ae18ce)
+> **Please cite:** Rodriguez et al. 2026a, in prep.
+> For the escape-velocity / weak-lensing concordance analysis, please also cite
+> [Rodriguez & Miller (2025), *The Concordance of Weak Lensing and Escape-velocity Mass Estimates for Galaxy Clusters*, ApJ, 995, 213](https://iopscience.iop.org/article/10.3847/1538-4357/ae18ce).
 
 ---
 
@@ -14,435 +14,184 @@ The basic goal is to identify the boundary of the projected cluster phase-space,
 
 ```text
 Escape_Velocity_Library-2026-Edition/
-├── AGAMA_Zv_calibration/
-│   ├── Zv_fits_qH2_-0.01.pkl
-│   ├── Zv_fits_qH2_-0.03.pkl
-│   ├── Zv_fits_qH2_-0.05.pkl
-│   └── ...
+├── AGAMA_Zv_calibration/            Z_v calibration for the bagged edge (66 files, Zv_fits_qH2_<label>.pkl)
 ├── Example/
-│   ├── run_escape_mass_example.ipynb
-│   └── Rines_galaxy_data.txt
+│   ├── run_escape_mass_example.ipynb   A7, step by step
+│   └── Rines_galaxy_data.txt           HeCS / HeCS-SZ redshifts used in the paper
 ├── Function_Libraries/
-│   ├── escape_analysis_functions.py
-│   └── escape_theory_functions.py
+│   ├── escape_mass.py                  the mass estimate of the paper: start here
+│   ├── edge_rules.py                   the bagged edge
+│   ├── escape_analysis_functions.py    phase space, edges, Z_v calibration, likelihood
+│   └── escape_theory_functions.py      escape speed, Dehnen/NFW halo, cosmology helpers
 └── README.md
 ```
 
-The primary user-facing example is:
+---
 
-```text
-Example/run_escape_mass_example.ipynb
+## Quick start
+
+```python
+import sys
+import numpy as np
+sys.path.insert(0, "/path/to/Escape_Velocity_Library-2026-Edition/Function_Libraries")
+from escape_mass import escape_mass, plot_phase_space
+
+gal = np.genfromtxt("Example/Rines_galaxy_data.txt")          # columns: RA [deg], Dec [deg], z
+cluster = (2.93854167, 32.41569444, 0.106)                     # A7: RA [deg], Dec [deg], z
+
+res = escape_mass(cluster, gal, "AGAMA_Zv_calibration", cosmo_params=[0.3, 0.7], cosmo_name="FlatLambdaCDM")
+print(f"log10 M200 = {res['med']:.3f} (+{res['hi'] - res['med']:.3f} / -{res['med'] - res['lo']:.3f})")
+plot_phase_space(res, gal)
 ```
 
-This notebook demonstrates the full mass-estimation pipeline on the galaxy spectroscopic data for the cluster **A7**.
+The first call builds a smoothed version of the $Z_v$ calibration (about three minutes) and caches it in `AGAMA_Zv_calibration/zv_cube_cache/`; later calls take seconds to tens of seconds per cluster.
+
+`Example/run_escape_mass_example.ipynb` runs the same cluster and shows the phase space, the edges, the pilot and final posteriors.
 
 ---
 
-## What the code does
+## The method
 
-At a high level, the pipeline:
+### 1. Phase space
 
-1. Loads a galaxy spectroscopic catalog with columns approximately of the form
+Galaxies are placed in projected radius $R$ and line-of-sight velocity
 
-   ```text
-   RA_deg   DEC_deg   redshift
-   ```
-
-2. Builds the projected radius–velocity phase-space around a cluster center.
-
-3. Computes line-of-sight velocities using
-
-   ```math
-   v_{\rm los} = c\,\frac{z_g-z_c}{1+z_c},
-   ```
-
-   where $z_g$ is the galaxy redshift and $z_c$ is the cluster redshift.
-
-4. Iteratively recenters the phase-space and removes interlopers using a shifting-gapper-style procedure.
-
-5. Measures the projected escape-velocity edge in radial bins.
-
-6. Compares the measured edge to a Dehnen/NFW-based theoretical escape profile.
-
-7. Corrects for the finite-sampling suppression of the observed phase-space edge using the calibrated $Z_v$ model.
-
-8. Runs an MCMC inference for $M_{200}$, usually reported as $\log_{10}(M_{200}/M_\odot)$.
-
-The main single-cluster entry point is:
-
-```python
-from escape_analysis_functions import MassEstimator_two_stage
+```math
+v_{\rm los} = c\,\frac{z_g - z_c}{1 + z_c}.
 ```
 
-The two-stage pipeline first performs a broad pilot run to identify the preferred aperture/mass scale, then performs a production run with the edge profile fixed using the pilot-stage aperture.
+The centre is iterated to the members' biweight location, galaxies beyond `cut` (default 4500 km s$^{-1}$) are removed, and interlopers are removed with a shifting gapper that does not reject galaxies inside `coremin_cut` $\times r_{200}$ (default 0.44).
+
+### 2. The bagged edge
+
+The edge is measured in 5 radial bins over $0.2$–$1\,r_{200}$. In each bin it is the **bootstrap-aggregated maximum** of $|v_{\rm los}|$: the expected fastest member of a bootstrap resample of the bin. Ordering the bin's $n$ members by $|v_{\rm los}|$ ($k = 1$ the fastest), this is
+
+```math
+\hat v_{\rm edge} = \sum_{k=1}^{n} w_k\,|v_{(k)}|, \qquad
+w_k = \left(\frac{n-k+1}{n}\right)^n - \left(\frac{n-k}{n}\right)^n,
+```
+
+about 63%, 23% and 9% on the three fastest members. The edge radius is weighted the same way. The rule has no free parameter. Over Millennium halos it gives the lowest mean squared error in $\log M$ of the rules tested: it lowers the scatter of the fastest member at almost no cost in bias. Unlike the 2025 pipeline, the edges are not forced to decrease with radius.
+
+### 3. The escape speed
+
+The halo is an NFW profile of mass $M_{200}$ with the Duffy et al. (2008) concentration, mapped onto a Dehnen profile fitted in $r/r_{200}$ over $0.2$–$1\,r_{200}$ (the range of the edge data). The escape speed in an accelerating universe is
+
+```math
+v_{\rm esc}^2(r) = -2\left[\Psi(r)-\Psi(r_{\rm eq})\right] - q(z)H^2(z)\left(r^2-r_{\rm eq}^2\right),
+```
+
+where $q(z)$ is the deceleration parameter and $r_{\rm eq}$ the radius where the gravitational and cosmological accelerations balance. The theory edge in each bin is evaluated at the radius of that bin's edge.
+
+### 4. The suppression $Z_v$
+
+In bin $j$, the measured edge is modelled as $v_{\rm esc}(R_j; M_{200}) / Z_{v,j}$. $Z_v$ depends on how many galaxies sample the bin and is calibrated on projections of AGAMA halos, **with the same bagged-edge rule**. For each bin, $Z_{v,j}$ follows a skew-$t$ distribution whose skewness and scale are power laws in the bin's member count $N_j$, whose location is an offset power law in $N_j$, and whose tail parameter rises with $N_j$ along a saturating (Hill) curve. $Z_v$ is marginalized in the likelihood with deterministic quadrature nodes. The velocity errors (`vesc_error_floor`, 30 km s$^{-1}$ for HeCS-like redshifts) enter the likelihood as well.
+
+The calibration files `AGAMA_Zv_calibration/Zv_fits_qH2_<label>.pkl` are labelled by $Q = q(z_{\rm cal})E^2(z_{\rm cal})$ of flat ΛCDM at $z_{\rm cal} = 0.01$, from $-1.00$ to $0.48$. A cluster is assigned the label with the same deceleration parameter $q(z)$, and the calibration is smoothed across labels (a robust cubic in each node), so neighbouring labels give continuous $Z_v$.
+
+The calibration belongs to the edge rule. Bagged edges sit below the fastest member, and the max-edge calibration does not account for this: using it with bagged edges lowers the masses by about 0.07 dex in Millennium and 0.10 dex in the (sparser) HeCS data.
+
+### 5. Free $r_{200}$
+
+The bins scale with $r_{200}$, which depends on the mass being fitted. The pipeline therefore works in two passes (`mode='mix'`):
+
+1. **Pilot.** The posterior of $\log M_{200}$ is computed with the bins moving with each trial mass's $r_{200}$.
+2. **Refits.** Every mode of the pilot posterior holding at least 10% of its probability is refitted with the bins fixed at that mode's $r_{200}$. The final posterior is the mixture of these refits, weighted by the modes' probabilities.
+
+No external mass enters. A few clusters have more than one self-consistent $r_{200}$; averaging over the modes keeps such a cluster from jumping between solutions when the data change slightly.
+
+The posterior is evaluated on a grid in $\log_{10} M_{200}$ (step 0.004 dex), and the result reports its median and 16th–84th percentiles. `M200_guess` only sets the grid window ($\pm 1$ dex) and the radius at which the phase space is first checked; it is not a prior on the mass. With `mode='fixed'` and `R200=` (Mpc), the pipeline fits at a fixed $r_{200}$.
 
 ---
 
-## Main physical model
+## Parameters of `escape_mass`
 
-The escape profile is modeled in an accelerating cosmological background as
+| Parameter | Default | Meaning |
+|---|---|---|
+| `cluster_positional_data` | | `(ra_deg, dec_deg, z)` of the cluster |
+| `galaxy_positional_data` | | `(N, 3)` array: RA [deg], Dec [deg], redshift |
+| `path_to_Zv_calibration` | | the `AGAMA_Zv_calibration` directory |
+| `cosmo_params`, `cosmo_name` | | e.g. `[Om0, h]`, `'FlatLambdaCDM'` |
+| `M200_guess` | 14.8 | log10 $M_{200}$: grid window and first sample check only |
+| `coremin_cut` | 0.44 | gapper core radius, in $r_{200}$ |
+| `cut` | 4500 | $\lvert v_{\rm los}\rvert$ cut [km s$^{-1}$] |
+| `bins` | 5 | radial bins over $0.2$–$1\,r_{200}$ |
+| `vesc_error_floor` | 30 | velocity error [km s$^{-1}$] |
+| `mode` | `'mix'` | `'mix'` (free $r_{200}$) or `'fixed'` (needs `R200`) |
+| `edge_rule` | `'bag'` | `'bag'` (matches the calibration here) or `'max'` |
 
-```math
-v_{\rm esc}^2(r)
-=
--2\left[\Psi(r)-\Psi(r_{\rm eq})\right]
--
-q(z)H^2(z)\left(r^2-r_{\rm eq}^2\right),
-```
+In the paper every cluster uses the defaults, except four catalog entries with `coremin_cut = 0` and two with a smaller `cut` (3000 or 2500 km s$^{-1}$), set by inspecting their phase spaces.
 
-where:
+## Outputs
 
-- $\Psi(r)$ is the matter-only gravitational potential,
-- $q(z)$ is the deceleration parameter,
-- $H(z)$ is the Hubble parameter,
-- $r_{\rm eq}$ is the equivalence radius where inward gravitational acceleration balances the outward cosmological acceleration term.
+`escape_mass` returns a dictionary:
 
-The observed phase-space edge is suppressed relative to the true 3D escape profile because the spectroscopic sampling is finite. In radial bin $j$, the model is approximately
+| Key | Meaning |
+|---|---|
+| `status` | `'ok'`, or `'invalid'` with a `reason` (e.g. too few galaxies in a bin) |
+| `med`, `lo`, `hi` | 50th, 16th, 84th percentiles of $\log_{10}(M_{200}/M_\odot)$ |
+| `R200_used` | $r_{200}$ [Mpc] of the refits, weighted by the modes |
+| `modes` | the pilot modes: peak, weight, $r_{200}$ and median of each refit |
+| `x1`, `l1` / `x2`, `l2` | gridded log posteriors of the pilot and of the final mixture |
+| `N_hat`, `y_obs`, `theta` | members per bin, edge speeds [km s$^{-1}$] and edge angles of the dominant mode |
+| `pilot_med`, `pilot_lo`, `pilot_hi` | percentiles of the pilot posterior |
 
-```math
-\widehat{v}_{{\rm esc},j}
-\sim
-\frac{v_{\rm esc,th}(R_j;M_{200},Q)}{Z_{v,j}},
-```
-
-where $R_j$ is the radius at which the edge is measured and $Z_{v,j}\geq 1$ is the finite-sampling suppression factor.
-
----
-
-## The AGAMA $Z_v$ calibration files
-
-The directory
-
-```text
-AGAMA_Zv_calibration/
-```
-
-contains precomputed calibration files for the suppression factor $Z_v$. You do **not** need to install or run AGAMA to use this library; the required calibration products are already stored as pickle files.
-
-The 2026 pipeline differs from the 2025 version in an important way: the $Z_v$ calibration is no longer indexed primarily by redshift and halo mass. Instead, it is indexed by the cosmological acceleration combination
-
-```math
-Q \equiv \frac{q(z)H^2(z)}{H_0^2}.
-```
-
-The calibration files are named like
-
-```text
-Zv_fits_qH2_-0.01.pkl
-Zv_fits_qH2_-0.03.pkl
-Zv_fits_qH2_-0.05.pkl
-...
-```
-
-where the number in the filename is the nearest available value of $Q=q(z)H^2(z)/H_0^2$. The calibration grid covers approximately
-
-```math
--1 \lesssim Q \lesssim 0.5,
-```
-
-with the value snapped to the nearest available calibration file, typically within $\Delta Q \simeq 0.02$–$0.03$. A value of $Q=0$ corresponds to removing the cosmological acceleration contribution, i.e. the static-universe limit for this term.
-
-For each value of $Q$, the calibration stores a model for
-
-```math
-p(Z_{v,j}\mid N_j,Q),
-```
-
-where:
-
-- $j$ is the radial bin,
-- $N_j$ is the number of accepted galaxies in that radial bin,
-- $Q=q(z)H^2(z)/H_0^2$,
-- $Z_{v,j}$ is the suppression factor in that bin.
-
-In each pickle file, the $Z_v$ distribution is modeled with a skew-$t$ distribution,
-
-```math
-Z_{v,j}
-\sim
-{\rm Skew}\text{-}t
-\left(
-\xi_j,
-\omega_j,
-\alpha_j,
-\nu_j
-\right),
-\qquad
-Z_{v,j}\geq 1.
-```
-
-Here:
-
-- $\xi_j$ is the location parameter,
-- $\omega_j$ is the scale parameter,
-- $\alpha_j$ is the skewness parameter,
-- $\nu_j$ is the fat-tail/degrees-of-freedom parameter.
-
-For the skewness, location, and scale parameters, the calibration stores best-fit slopes and intercepts as functions of $\log_{10}N_j$. Schematically,
-
-```math
-\log_{10}\alpha_j(N_j)
-=
-a_{\alpha,j}\log_{10}N_j+b_{\alpha,j},
-```
-
-```math
-\log_{10}\xi_j(N_j)
-=
-a_{\xi,j}\log_{10}N_j+b_{\xi,j},
-```
-
-and
-
-```math
-\log_{10}\omega_j(N_j)
-=
-a_{\omega,j}\log_{10}N_j+b_{\omega,j}.
-```
-
-The fat-tail parameter $\nu_j$ is also stored in each pickle file, but it is modeled with a sigmoid-like function of $N_j$, allowing the distribution to have heavier tails at low sampling and to approach a more Gaussian form at high sampling.
-
-The calibration was estimated from several hundred line-of-sight draws across a range of $N$ values chosen to cover the approximate sampling range encountered in the data. For a given cluster redshift, cosmology, radial bin, and phase-space sampling, the pipeline selects the appropriate $Q$-indexed calibration file and evaluates the corresponding $Z_v$ distribution.
+`plot_phase_space(res, gal)` draws the members, the interlopers, the bagged edges and the predicted edge (16–84% over $Z_v$) at the median mass.
 
 ---
 
-## Quick start: A7 example
+## Diagnostics
 
-The main example notebook is:
-
-```text
-Example/run_escape_mass_example.ipynb
-```
-
-It shows how to run the pipeline on a sample galaxy spectroscopic catalog for the cluster **A7**.
-
-
-The output dictionary contains the posterior mass summary, typically including the median and 68% credible interval for
-
-```math
-\log_{10}\left(M_{200}/M_\odot\right).
-```
-
-The notebook also produces diagnostic plots showing the phase-space, measured edge, posterior distribution, and final model comparison.
+Look at the phase space of every cluster. Check that the edges follow the visible envelope of the members and that no bin is set by a few galaxies far from the rest. If an edge is set by a structure along the line of sight, lower `cut`. If the core is over-cleaned, set `coremin_cut = 0`. If `res['modes']` has several entries, the cluster has more than one self-consistent $r_{200}$. The mixture accounts for this, but it is worth checking which phase space each mode corresponds to.
 
 ---
 
-## Important hyperparameters
+## Validation
 
-Some systems require modest tuning of the phase-space or edge-definition hyperparameters. The most common ones are:
-
-### `vesc_error_floor`
-
-```python
-vesc_error_floor = 30
-```
-
-This is the velocity uncertainty floor in km/s used in the edge likelihood. For the HeCS/HeCS-SZ-style spectroscopic data used in Rodriguez & Miller (2025), $30\,{\rm km\,s^{-1}}$ corresponds roughly to the spectroscopic redshift uncertainty propagated into the edge-profile uncertainty.
-
-If your spectroscopic data have larger velocity uncertainties, this value should be increased accordingly.
-
-### `coremin_cut`
-
-```python
-coremin_cut = 0.44
-```
-
-This sets the inner radius, in units of $r_{200}$, used by the interloper-rejection logic. In practice, this controls how aggressively the shifting-gapper procedure is allowed to reject galaxies in the cluster core.
-
-Changing this value can be useful if the central phase-space is visibly over-cleaned or under-cleaned.
-
-### `cut`
-
-```python
-cut = 4500
-```
-
-This is the maximum allowed absolute line-of-sight peculiar velocity, in km/s, used when constructing the phase-space:
-
-```math
-|v_{\rm los}| < {\tt cut}.
-```
-
-The default value is $4500\,{\rm km\,s^{-1}}$. In some systems, especially if a high-velocity interloper is affecting the edge, a smaller value such as
-
-```python
-cut = 3000
-```
-
-may be more appropriate.
-
-### `NON_INC`
-
-```python
-NON_INC = True
-```
-
-This boolean controls whether the measured edge profile is encouraged to be non-increasing with radius. This is useful because escape-velocity profiles should generally decline with radius, and poorly sampled outer bins can otherwise produce unphysical rises.
-
-For some disturbed, merging, or sparsely sampled systems, however, this constraint can make the edge identification worse. In those cases, try
-
-```python
-NON_INC = False
-```
-
-which uses the maximum velocities on the edges rather than enforcing the non-increasing behavior.
-
----
-
-## Recommended diagnostic checks
-
-The two-stage pipeline shows both the pilot-stage and production-stage results. It is important to inspect:
-
-1. The pilot posterior.
-2. The production posterior.
-3. The phase-space edge profile.
-4. Whether the measured edge visually follows the boundary of the galaxy phase-space.
-5. Whether individual bins are dominated by obvious interlopers or very low sampling.
-
-If the pilot posterior is highly non-Gaussian, strongly multi-modal, or clearly inconsistent with the visual phase-space boundary, consider changing:
-
-```python
-NON_INC = False
-```
-
-or reducing the velocity cut, for example:
-
-```python
-cut = 3000
-```
-
-instead of
-
-```python
-cut = 4500
-```
-
-Roughly 5–10% of systems may require some fine-tuning of `coremin_cut`, `cut`, or `NON_INC` to ensure that the measured edge profile traces the visual phase-space boundary.
+Run with the paper's settings, `escape_mass` reproduces the paper's masses exactly (median and 68% interval identical to every digit). We checked ten catalog entries (A7, A1246, A1689 twice, A1795, A2033, A2219 twice, A2631, ZwCl1021.0+0426), including clusters with two to four pilot modes and one with `cut = 3000`. For A7 the result is $\log_{10} M_{200} = 14.876^{+0.081}_{-0.074}$.
 
 ---
 
 ## Installation
 
-This is a pure-Python research code. A typical environment can be created with:
-
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-
-pip install numpy scipy pandas astropy emcee matplotlib jupyter
+pip install numpy scipy astropy matplotlib emcee jupyter
 ```
 
-Depending on which notebooks and plotting options are used, you may also want:
-
-```bash
-pip install corner
-```
+`colossus` is needed only for concentration models other than the default Duffy et al. (2008) relation.
 
 ---
 
-## Required input format
+## Changes from earlier versions
 
-For the standard sky-coordinate mode, the galaxy catalog should be an array with shape
+Relative to the 2025 library (Rodriguez & Miller 2025):
 
-```text
-(N_galaxies, 3)
-```
+1. The edge is the bootstrap-aggregated maximum in each bin; the edges are no longer forced to fall with radius.
+2. The $Z_v$ calibration is built for that edge rule, per radial bin, as a skew-$t$ in each bin's member count, and is marginalized with quadrature nodes.
+3. $Z_v$ is labelled by the deceleration parameter $q(z)$ and smoothed across labels.
+4. The NFW halo is mapped onto the Dehnen profile in $r/r_{200}$ over $0.2$–$1\,r_{200}$.
+5. The theory edge is evaluated at each bin's edge radius.
+6. $r_{200}$ is free and found from the escape data alone: a pilot posterior and a refit at each of its modes, averaged over the modes. Earlier versions used a lensing mass to break ties between modes.
+7. The posterior is evaluated on a grid instead of with MCMC.
+8. `escape_mass` replaces `MassEstimator_two_stage`, the MCMC driver of the first 2026 release.
 
-with columns:
-
-```text
-RA_deg   DEC_deg   redshift
-```
-
-where RA and Dec are decimal degrees and redshift is dimensionless.
-
-The cluster position should be passed as:
-
-```python
-cluster_positional_data = (cl_ra_deg, cl_dec_deg, cl_z)
-```
-
-where `cl_z` is the cluster redshift.
-
-The initial mass estimate should be passed in log space:
-
-```python
-M200_estimate = log10(M200 / Msun)
-```
-
----
-
-## Main outputs
-
-The mass-estimation routine returns a dictionary. On a successful run, the key quantities include:
-
-```python
-results["median"]
-results["one_sig_down"]
-results["one_sig_up"]
-results["samples"]
-results["acceptance"]
-```
-
-where the mass values are in
-
-```math
-\log_{10}\left(M_{200}/M_\odot\right).
-```
-
-The plotting routines also show or save diagnostic phase-space and posterior plots, depending on the settings passed to `MassEstimator_two_stage`.
-
----
-
-## Notes on the 2026 update
-
-Relative to the 2025 version, the main changes are:
-
-1. The $Z_v$ model is now a skew-$t$ distribution rather than a skew-normal distribution.
-
-2. The calibration is now bin-wise:
-
-   ```math
-   \mathbf{N} = (N_1,\ldots,N_{\rm bins}),
-   ```
-
-   rather than being controlled by a single total sampling value.
-
-3. The theoretical edge is evaluated at the actual projected radius of the galaxy defining the edge in each bin, rather than at fixed bin centers.
-
-4. The calibration is indexed by
-
-   ```math
-   Q = q(z)H^2(z)/H_0^2,
-   ```
-
-   rather than redshift and mass separately.
-
-5. $Z_v$ is marginalized using deterministic quadrature nodes, rather than by drawing a single stochastic realization in each likelihood evaluation.
-
-6. The default user-facing mass estimator uses a two-stage procedure to reduce sensitivity to the initial mass guess and to converge to an aperture determined by the escape data.
+The cosmological inference code (fitting $q(z)H^2(z)$ with many clusters) is not part of this repository.
 
 ---
 
 ## Data acknowledgement
 
-The example data are based on galaxy spectroscopy from HeCS / HeCS-SZ-style cluster observations. Users should cite the appropriate data source if using these catalogs directly.
+The example data are HeCS and HeCS-SZ redshifts (Rines et al. 2013, 2016). Please cite the original data papers if you use the catalog.
 
 ---
 
 ## Citation
 
-If you use this library, please cite:
-
 ```text
 Rodriguez et al. 2026a, in prep.
-```
 
-Please also cite the previous escape-velocity / weak-lensing concordance analysis:
-
-```text
-Rodriguez, A. & Miller, C. J. 2025,
-The Concordance of Weak Lensing and Escape-velocity Mass Estimates for Galaxy Clusters,
-ApJ, 995, 213.
-https://iopscience.iop.org/article/10.3847/1538-4357/ae18ce
+Rodriguez, A. & Miller, C. J. 2025, The Concordance of Weak Lensing and Escape-velocity Mass Estimates
+for Galaxy Clusters, ApJ, 995, 213. https://iopscience.iop.org/article/10.3847/1538-4357/ae18ce
 ```
