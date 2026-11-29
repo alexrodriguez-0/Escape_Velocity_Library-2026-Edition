@@ -2,14 +2,15 @@
 
 The edge in each radial bin is built from the bin's members, with no tuned parameter:
 
-  max   the fastest member of the bin (|v_los| maximum), at that galaxy's radius.
-  bag   bootstrap-aggregated maximum (the paper's rule): the expected fastest member of a bootstrap resample of the
-        bin. This is an L-statistic on the bin's members ordered by |v_los|, with weights
+  max   the fastest member of the bin (|v_los| maximum), at that galaxy's radius. This is the paper's rule, and the
+        Z_v calibration in AGAMA_Zv_calibration/ is built for it (from the fastest bound member of AGAMA halos).
+  bag   bootstrap-aggregated maximum: the expected fastest member of a bootstrap resample of the bin. This is an
+        L-statistic on the bin's members ordered by |v_los|, with weights
             w_k = ((n-k+1)/n)^n - ((n-k)/n)^n        (k = 1 the fastest of n members; 0.63, 0.23, 0.09, ... for large n),
-        and the edge radius is weighted the same way.
+        and the edge radius is weighted the same way. Kept for comparison only.
 
-Each rule needs a Z_v calibration built with the same rule (AGAMA_Zv_calibration/ holds the one for bag). Using the
-max-edge calibration with bagged edges biases the masses low (by about 0.07 dex in Millennium).
+Each rule needs a Z_v calibration built with the same rule. Bagged edges sit below the fastest member, so using them
+with the calibration shipped here biases the masses low (by about 0.07 dex in Millennium).
 
 patch_get_edge(rule) makes ClusterDataHandler.get_edge return the rule's edges; escape_mass.configure() calls it.
 """

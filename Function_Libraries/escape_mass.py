@@ -6,14 +6,14 @@
     plot_phase_space(res)
 
 Method (each step is the paper's choice; see the README):
-  * Phase space: projected radius and v_los = c (z_g - z_c)/(1 + z_c), recentred, interlopers removed with the
-    shifting gapper (coremin_cut, cut).
-  * Edge: in each of 5 radial bins over 0.2-1 r200, the bootstrap-aggregated maximum |v_los| of the bin's members
-    (edge_rules.py), placed at the matching radius.
+  * Phase space: projected radius and v_los = c (z_g - z_c)/(1 + z_c), recentred, |v_los| < cut, interlopers removed
+    with the shifting gapper (20 galaxies per bin, 600 km/s) at all radii (coremin_cut = 0).
+  * Edge: in each of 5 radial bins over 0.2-1 r200, the fastest member of the bin (largest |v_los|), at its radius.
   * Theory: the escape speed of a Dehnen profile fitted to an NFW halo of mass M200 (Duffy et al. 2008 concentration),
     fitted in r/r200 over 0.2-1 r200, with the cosmological q(z) H(z)^2 term.
-  * Sampling: the observed edge in bin j is v_esc / Z_v,j with Z_v,j >= 1. Z_v is calibrated on AGAMA halos for the
-    same edge rule as a function of the bin's member count and q(z), and marginalized with quadrature nodes.
+  * Sampling: the observed edge in bin j is v_esc / Z_v,j with Z_v,j >= 1. Z_v is calibrated once, on the fastest
+    bound member of projected AGAMA halos (no interloper rejection, no cap), as a function of the bin's member count
+    and q(z), and marginalized with quadrature nodes.
   * Free r200: the bins move with each trial mass in a first pass (pilot). Every mode of the pilot holding at least
     10% of its probability is refitted with the bins fixed at that mode's r200, and the mass posterior is the mixture
     of these refits weighted by the modes' probabilities (mode='mix'). No external mass enters.
@@ -35,7 +35,7 @@ STEP = 0.004                   # grid step in log10 M200 [dex]
 _MODELERS = {}
 
 
-def configure(edge_rule='bag', x_min=0.2, edge_range=(0.2, 1.0)):
+def configure(edge_rule='max', x_min=0.2, edge_range=(0.2, 1.0)):
     """Set the module-level choices of the paper: edge rule, Dehnen fit range, Z_v lookup by q(z) on the smoothed
     calibration, and the radial range of the edge bins (in units of r200)."""
     edge_rules.patch_get_edge(edge_rule)
@@ -109,8 +109,8 @@ def basins(x, lp, min_frac=0.10):
 
 
 def escape_mass(cluster_positional_data, galaxy_positional_data, path_to_Zv_calibration, cosmo_params,
-                cosmo_name='FlatLambdaCDM', M200_guess=14.8, coremin_cut=0.44, cut=4500.0, bins=5,
-                vesc_error_floor=30.0, mode='mix', R200=None, edge_rule='bag', min_mode_fraction=0.10):
+                cosmo_name='FlatLambdaCDM', M200_guess=14.8, coremin_cut=0.0, cut=4500.0, bins=5,
+                vesc_error_floor=30.0, mode='mix', R200=None, edge_rule='max', min_mode_fraction=0.10):
     """Escape-velocity M200 of one cluster.
 
     Parameters
@@ -120,11 +120,14 @@ def escape_mass(cluster_positional_data, galaxy_positional_data, path_to_Zv_cali
     path_to_Zv_calibration : directory of the Zv_fits_qH2_*.pkl files (AGAMA_Zv_calibration/ in this repository).
     cosmo_params, cosmo_name : e.g. [Om0, h] and 'FlatLambdaCDM'.
     M200_guess : log10 M200 [Msun]; sets the grid window (+-1 dex) and the radius of the sample checks only.
-    coremin_cut, cut : shifting-gapper core radius (in r200) and the |v_los| cut [km/s] of the phase space.
+    coremin_cut : radius (in r200) inside which the shifting gapper keeps every galaxy. 0 (the paper) applies the
+        gapper at all radii.
+    cut : |v_los| cut [km/s] of the phase space.
     bins : number of radial bins over 0.2-1 r200.
     vesc_error_floor : velocity error [km/s] added to each edge (30 km/s for HeCS-like redshifts).
     mode : 'mix' (free r200, the paper) or 'fixed' (bins fixed at R200 [Mpc], which must then be given).
-    edge_rule : 'bag' (the paper; matches the calibration shipped here) or 'max'.
+    edge_rule : 'max' (the paper: the fastest member; matches the calibration shipped here) or 'bag' (the
+        bootstrap-aggregated maximum, which needs a calibration built for it; not shipped).
 
     Returns
     -------
@@ -241,7 +244,7 @@ def phase_space(res, galaxy_positional_data, R200=None, logM=None):
 
 
 def plot_phase_space(res, galaxy_positional_data, ax=None, title=None):
-    """Phase space with the bagged edges and the predicted edge at the median mass."""
+    """Phase space with the edges and the predicted edge at the median mass."""
     import matplotlib.pyplot as plt
     P = phase_space(res, galaxy_positional_data)
     if ax is None:
@@ -254,7 +257,7 @@ def plot_phase_space(res, galaxy_positional_data, ax=None, title=None):
     for s in (1, -1):
         ax.fill_between(xe, s * P['pred'][:, 0], s * P['pred'][:, 2], color='C0', alpha=0.25, lw=0)
         ax.plot(xe, s * P['pred'][:, 1], color='C0', lw=1.2, label='predicted edge' if s == 1 else None)
-        ax.plot(xe, s * P['v_edge'], 'o', color='k', ms=4, label='bagged edge' if s == 1 else None)
+        ax.plot(xe, s * P['v_edge'], 'o', color='k', ms=4, label=('%s edge' % res['edge_rule']) if s == 1 else None)
     for b in (0.2, 1.0):
         ax.axvline(b, color='0.85', lw=0.8)
     ax.set_xlim(0.1, 1.1)
