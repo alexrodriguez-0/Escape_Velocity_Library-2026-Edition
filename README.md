@@ -20,7 +20,6 @@ Escape_Velocity_Library-2026-Edition/
 │   └── Rines_galaxy_data.txt           HeCS / HeCS-SZ redshifts used in the paper
 ├── Function_Libraries/
 │   ├── escape_mass.py                  the mass estimate of the paper: start here
-│   ├── edge_rules.py                   edge rules: the fastest member (the paper) and the bagged maximum
 │   ├── escape_analysis_functions.py    phase space, edges, Z_v calibration, likelihood
 │   └── escape_theory_functions.py      escape speed, Dehnen/NFW halo, cosmology helpers
 └── README.md
@@ -68,8 +67,6 @@ The edge is measured in 5 radial bins over $0.2$–$1\,r_{200}$. In each bin it 
 
 The edge statistic and the interloper rejection act on the same fast galaxies, so the paper chooses them together, with the calibration held fixed: among 9 edge rules and 11 gapper settings, the fastest member with the gapper at all radii has the lowest mean squared error of $\log M$ on Millennium halos of known mass (bias $+0.007$ dex, RMSE $0.105$ dex). Smoothing the edges with radius lowers the scatter of the edge profile but not of the mass, and capping them to fall with radius biases the masses low against a calibration made without the cap (paper, Appendix A).
 
-`edge_rule='bag'` gives the bootstrap-aggregated maximum (the expected fastest member of a bootstrap resample of the bin), the rule of the Nov 28, 2026 update, for comparison. It needs a calibration built for it, which is not shipped here.
-
 ### 3. The escape speed
 
 The halo is an NFW profile of mass $M_{200}$ with the Duffy et al. (2008) concentration, mapped onto a Dehnen profile fitted in $r/r_{200}$ over $0.2$–$1\,r_{200}$ (the range of the edge data). The escape speed in an accelerating universe is
@@ -86,7 +83,7 @@ In bin $j$, the measured edge is modelled as $v_{\rm esc}(R_j; M_{200}) / Z_{v,j
 
 The calibration files `AGAMA_Zv_calibration/Zv_fits_qH2_<label>.pkl` are labelled by $Q = q(z_{\rm cal})E^2(z_{\rm cal})$ of flat ΛCDM at $z_{\rm cal} = 0.01$, from $-1.00$ to $0.48$. A cluster is assigned the label with the same deceleration parameter $q(z)$, and the calibration is smoothed across labels (a robust cubic in each node), so neighbouring labels give continuous $Z_v$.
 
-The calibration belongs to the edge rule: bagged edges sit below the fastest member, so using them with this calibration lowers the masses (by about 0.07 dex in Millennium).
+The calibration belongs to the edge statistic: an edge other than the fastest member needs its own calibration.
 
 ### 5. Free $r_{200}$
 
@@ -115,7 +112,6 @@ The posterior is evaluated on a grid in $\log_{10} M_{200}$ (step 0.004 dex), an
 | `bins` | 5 | radial bins over $0.2$–$1\,r_{200}$ |
 | `vesc_error_floor` | 30 | velocity error [km s$^{-1}$] |
 | `mode` | `'mix'` | `'mix'` (free $r_{200}$) or `'fixed'` (needs `R200`) |
-| `edge_rule` | `'max'` | `'max'` (the fastest member; matches the calibration here) or `'bag'` |
 
 In the paper every cluster uses the defaults, except two catalog entries with a smaller `cut`, set by inspecting their phase spaces: A1689 from CCCP (3000 km s$^{-1}$) and A2645 (2500 km s$^{-1}$).
 
@@ -175,7 +171,7 @@ Relative to the 2025 library (Rodriguez & Miller 2025):
 8. The posterior is evaluated on a grid instead of with MCMC.
 9. `escape_mass` replaces `MassEstimator_two_stage`, the MCMC driver of the first 2026 release.
 
-Relative to the Nov 28, 2026 update, which used the bootstrap-aggregated maximum with a calibration built for it and kept the gapper out of the inner $0.44\,r_{200}$: the edge is the fastest member, the calibration is the fixed one described above, and the gapper acts at all radii. The edge statistic and the gapper were chosen together by their error in mass on Millennium halos, with the calibration fixed (paper, Appendix A).
+Relative to the Nov 28, 2026 update, the edge is the fastest member, the calibration is the fixed one described above, and the gapper acts at all radii. The edge statistic and the gapper were chosen together by their error in mass on Millennium halos, with the calibration fixed (paper, Appendix A).
 
 The cosmological inference code (fitting $q(z)H^2(z)$ with many clusters) is not part of this repository.
 
