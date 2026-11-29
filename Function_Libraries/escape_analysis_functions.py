@@ -1,32 +1,24 @@
-"""Escape-velocity mass and cosmology inference pipeline.
+"""Escape-velocity mass estimation from projected phase-space edges (Escape Velocity Library, 2026 edition).
 
-This module implements the end-to-end workflow used to infer galaxy-cluster masses
-from projected phase-space escape edges, and to propagate those constraints into
-cosmological parameter inference.
+The classes and functions here measure the escape edge of a cluster's projected phase space and evaluate the likelihood
+of M200 given that edge. escape_mass.py turns them into the mass estimate of Rodriguez et al. (2026); start there.
 
-Key updates implemented in this version of the pipeline
-------------------------------------------------------
-* **Z_v (phase-space suppression) model:** skew-normal → **skew‑t** per radial bin.
-* **No explicit mass dependence in Z_v:** suppression is calibrated primarily as a
-  function of sampling, using **N per radial bin** (rather than total N), and the
-  edge is evaluated at the **actual radius of the selected edge galaxy** in each bin
-  (rather than fixed bin centers).
-* **Likelihood treatment:** instead of drawing a single Z_v realization, the
-  likelihood can **marginalize over Z_v** using deterministic quadrature nodes.
-* **Cosmology dependence of Z_v:** the calibration is indexed by **qH²** (a proxy
-  for cosmological acceleration effects) rather than redshift alone.
+    EscapeVelocityModeling        theory edge (Dehnen fit to an NFW halo) and the AGAMA Z_v calibration
+    ClusterDataHandler            phase space: recentring, shifting-gapper interloper removal, edges per radial bin
+    MCMCMassEstimator             the likelihood of log10 M200 (lnprob); Z_v is marginalized with quadrature nodes
+    zv_smooth_cube                the Z_v calibration smoothed across its q(z) labels (cached on disk)
+    mass_estimation_preprocessing, preflight_validate_or_raise, InvalidSampleError
+                                  build and check the phase space before a fit
+    get_velocity_dispersion_data  members inside an aperture (used by the dispersion pipeline)
 
-The main user-facing entry points are:
-  - :class:`EscapeVelocityModeling` (theory + Z_v calibration),
-  - :class:`MCMCMassEstimator` (single-cluster mass inference),
-  - :func:`MassEstimator_two_stage` (batch driver with post-processing).
-
-Notes
------
-This file depends on ``escape_theory_functions`` for cosmology and escape-profile
-theory utilities (e.g., ``D_A``, ``rho_crit_z``, ``v_esc_dehnen``).
+Module settings used by the paper: MASS_ZV_VARIABLE = 'q' (Z_v looked up by the deceleration parameter q(z)),
+MASS_ZV_INTERP = 'smooth' (smoothed calibration), EDGE_RANGE = (0.2, 1.0) (edge bins over 0.2-1 r200).
+Theory utilities (D_A, rho_crit_z, v_esc_dehnen, ...) come from escape_theory_functions.
 """
 
+import os as _os, sys as _sys
+if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import os
 import pickle
 from multiprocessing import Pool
@@ -50,6 +42,7 @@ from dataclasses import dataclass
 from scipy.special import logsumexp
 from scipy.stats import norm
 import glob
+from astropy import constants as astroc
 from scipy.stats import gaussian_kde
 from scipy.signal import find_peaks
 from scipy.stats import norm
@@ -182,6 +175,8 @@ class EscapeVelocityModeling:
         all_mass_0 = np.array(all_mass_0)
         all_r_s = np.array(all_r_s)
         all_gamma = np.array(all_gamma)
+        
+        #print(all_mass_0,all_r_s,all_gamma)
 
         if qH2 is None:
             return v_esc_dehnen(theta, z, all_mass_0, all_r_s, all_gamma, cosmo_params, case)
@@ -277,12 +272,14 @@ class EscapeVelocityModeling:
         N = np.asarray(N, float)
 
         # unpack
-        (a_m, a_b), (loc_m, loc_b), (sc_m, sc_b), nu_params = fit_parameters
+        (a_m, a_b), loc_par, (sc_m, sc_b), nu_params = fit_parameters
+        loc_m, loc_b = loc_par[0], loc_par[1]
+        loc_off = float(loc_par[2]) if len(loc_par) > 2 else 0.0   # (Nov 12 2026) offset power law: loc = off + 10**(...)
 
         # power laws
         logN = np.log10(N)
         skew  = 10.0**(a_m   * logN + a_b)
-        loc   = loc_sign * 10.0**(loc_m * logN + loc_b)
+        loc   = loc_sign * (loc_off + 10.0**(loc_m * logN + loc_b))
         scale = 10.0**(sc_m * logN + sc_b)
 
         # ν: Hill (3 params) or Richards (4 params)
@@ -358,7 +355,7 @@ class EscapeVelocityModeling:
         qH2_near = float(self._qH2_grid[idx])
 
         # Enforce tolerance ONLY in the constraining regime (qH2 <= 0)
-        if (qH2_use <= 0.0) and (dmin > tol):
+        if (dmin > tol):
             raise ValueError(
                 f"No qH² calibration within {tol} of qH²={qH2_use:.3f}. "
                 f"Closest grid value is {qH2_near:.3f} (Δ={dmin:.3f})."
@@ -658,7 +655,6 @@ class EscapeVelocityModeling:
         return ppf
 
 
-
     def Zv_quantile_nodes(self, N_hat, nbins, qH2, K=64, return_logW=True):
         """Deterministic Gauss–Legendre quadrature nodes for the truncated Z_v distribution.
 
@@ -731,6 +727,46 @@ class EscapeVelocityModeling:
 # -----------------------------------------------------------------------------
 # Data preparation: centering, interloper removal, edge finding
 # -----------------------------------------------------------------------------
+
+
+# Speed-ups for the free-R200 data likelihood (Nov 9 2026). With DirectDataPass=False every proposal re-centres the
+# cluster and re-projects the galaxy catalogue about 20 times, each with an angular-diameter distance computed by
+# numerical integration and an angular separation for every galaxy in the catalogue passed in.
+_DA_SPLINES = {}
+
+
+def _D_A_fast(z, cosmo_params, case, zmax=1.5, n=3001):
+    """D_A(z) in Mpc from a cubic spline of escape_theory_functions.D_A, built once per cosmology (rel. error ~1e-9)."""
+    z = float(z)
+    key = (tuple(float(p) for p in np.atleast_1d(cosmo_params)), str(case))
+    spl = _DA_SPLINES.get(key)
+    if spl is None:
+        from scipy.interpolate import CubicSpline
+        zg = np.linspace(0.0, zmax, n)
+        dg = np.array([0.0] + [D_A(x, cosmo_params, case).value for x in zg[1:]])
+        spl = _DA_SPLINES[key] = CubicSpline(zg, dg)
+    if not (0.0 < z < zmax):
+        return float(D_A(z, cosmo_params, case).value)
+    return float(spl(z))
+
+
+def _precut_galaxy_catalog(gal, cluster_positional_data, log10M200_max, cut, cosmo_params, cosmo_name,
+                           r_fac=4.0, dv_pad=5000.0):
+    """Galaxies of an (N, 3) RA/Dec/z catalogue that can ever enter the selection of mass_estimation_preprocessing.
+
+    The selection keeps 0.2-1 R200 and |v_los| < cut about a centre that the re-centring moves by much less than R200,
+    so galaxies beyond r_fac times the largest R200 allowed by the prior, or beyond cut + dv_pad in velocity, never
+    enter. Cutting them once leaves the likelihood unchanged and makes each call independent of the catalogue size.
+    """
+    gal = np.asarray(gal, float)
+    ra0, dec0, z0 = (float(x) for x in cluster_positional_data)
+    rho_c = rho_crit_z(z0, cosmo_params, cosmo_name).to(u.Msun / u.Mpc**3).value
+    R_max = (3.0 * 10.0 ** float(log10M200_max) / (800.0 * np.pi * rho_c)) ** (1.0 / 3.0)
+    d_A = D_A(z0, cosmo_params, cosmo_name).value
+    sep = angular_separation(np.radians(ra0), np.radians(dec0), np.radians(gal[:, 0]), np.radians(gal[:, 1]))
+    v = (const.c.value / 1000.0) * (gal[:, 2] - z0) / (1.0 + z0)
+    keep = (np.asarray(sep) * d_A < r_fac * R_max) & (np.abs(v) < float(cut) + dv_pad)
+    return gal[keep]
 
 
 class ClusterDataHandler:
@@ -1005,7 +1041,7 @@ class ClusterDataHandler:
         -----
         Distances are computed using the ``D_A`` helper from ``escape_theory_functions``.
         """
-        d_A = D_A(cl_z, cosmo_params, case).value
+        d_A = _D_A_fast(cl_z, cosmo_params, case)
         sep = angular_separation(
             np.radians(cl_ra), np.radians(cl_dec),
             np.radians(gal_ras), np.radians(gal_decs)
@@ -1225,7 +1261,7 @@ class ClusterDataHandler:
         cut,
         cosmo_params,
         case,
-        NON_INC=True,
+        NON_INC=False,
         smooth=False,
         q=1,
         min_in_bin=5,
@@ -1322,6 +1358,13 @@ class ClusterDataHandler:
         return vesc_data_r, vesc_data_theta, vesc_data, N_eff
 
 
+# Z_v calibration label used by the mass pipeline (MCMCMassEstimator): 'Q' = q H^2 / H0^2 (original), 'q' = q(z).
+MASS_ZV_VARIABLE = 'q'   # Z_v looked up by q(z) (the Ncount5 labels); 'Q' = qH^2/H0^2
+EDGE_RANGE = (0.2, 1.0)   # (Nov 23 2026) radial range of the edge bins in units of R200 (0.2-1.96 with 11 bins for the extended analysis)
+# Z_v calibration interpolation in the mass pipeline: 'nearest' (original: nearest calibration file, tol 0.02) or
+# 'smooth' (robust cubic in cbrt(label) across the calibration files, as in the qH2 letter; see zv_smooth_cube).
+MASS_ZV_INTERP = 'smooth'   # smoothed calibration cube; 'nearest' = nearest label file
+
 
 class MCMCMassEstimator:
     """Single-cluster Bayesian mass inference from escape edges.
@@ -1354,6 +1397,8 @@ class MCMCMassEstimator:
         cosmo_params, cosmo_name, DirectDataPass, vesc_error_floor,
         fix_R200, NON_INC, smooth,
         student_t=False,
+        zv_variable=None,
+        zv_interp=None,
     ):
         """Initialize the single-cluster mass estimator.
 
@@ -1396,6 +1441,10 @@ class MCMCMassEstimator:
         self.escape_modeler = escape_modeler
         self.cluster_positional_data = cluster_positional_data
         self.galaxy_positional_data = galaxy_positional_data
+        if (not DirectDataPass) and np.ndim(galaxy_positional_data) == 2 and np.shape(galaxy_positional_data)[1] >= 3:
+            # Only galaxies that can ever enter the selection (see _precut_galaxy_catalog); the likelihood is unchanged.
+            self.galaxy_positional_data = _precut_galaxy_catalog(
+                galaxy_positional_data, cluster_positional_data, log10M200_max, cut, cosmo_params, cosmo_name)
         self.coremin_cut = coremin_cut
         self.cut = cut
         self.bins = bins
@@ -1415,7 +1464,25 @@ class MCMCMassEstimator:
         self.qH2 = (
             q_z_function(z=self.cl_z, cosmo_params=self.cosmo_params, case=self.cosmo_name)
             * (H_z_function(z=self.cl_z, cosmo_params=self.cosmo_params, case=self.cosmo_name).value ** 2)
-        ) / ((self.cosmo_params[1] * 100) ** 2)
+        ) / ((self.cosmo_params[-1] * 100) ** 2)
+        # Z_v calibration label (Nov 9 2026). The AGAMA files are labelled by q (Q_cal at z_cal = 0.01, i.e. ~q), and in
+        # units of R200 the cosmological term depends on q alone: q H^2 r^2 / (G M200 / r) = q x^3 / 100 at r = x R200.
+        # 'Q' (default, as before) looks the calibration up by q H^2 / H0^2; 'q' by q(z), as the cosmology estimator does.
+        # Set per estimator (zv_variable=) or for the whole module (escape_analysis_functions.MASS_ZV_VARIABLE = 'q').
+        self.zv_variable = zv_variable or globals().get('MASS_ZV_VARIABLE', 'Q')
+        self.zv_label = (float(zv_label_from_q(q_z_function(z=self.cl_z, cosmo_params=self.cosmo_params,
+                                                           case=self.cosmo_name)))
+                         if self.zv_variable == 'q' else self.qH2)
+        # Z_v interpolation across the calibration files (Nov 9 2026): 'nearest' (original) or 'smooth', a
+        # per-cluster table from the smoothed calibration (zv_smooth_cube) interpolated in log10 N per proposal.
+        self.zv_interp = zv_interp or globals().get('MASS_ZV_INTERP', 'nearest')
+        if self.zv_interp == 'smooth':
+            _cube = zv_smooth_cube(escape_modeler, int(bins))
+            self._zv_logN = np.asarray(_cube['logN'], float)
+            self._zv_logW = np.asarray(_cube['logW'], float)
+            self._zv_tab = zv_smooth_eval(_cube['fit'], self.zv_label)  # (nN, K, bins)
+        elif self.zv_interp != 'nearest':
+            raise ValueError(f"zv_interp must be 'nearest' or 'smooth', got {self.zv_interp!r}")
         self.rho_c = rho_crit_z(
             self.cl_z, self.cosmo_params, self.cosmo_name
         ).to(u.Msun / u.Mpc**3).value
@@ -1471,15 +1538,34 @@ class MCMCMassEstimator:
         cache["sigma0"] = np.full_like(cache["y_obs"], float(self.vesc_error_floor), dtype=float)
 
 
-        Z_nodes, logW = self.escape_modeler.Zv_quantile_nodes(
-            cache["N_hat"], self.bins, self.qH2
-        )
+        Z_nodes, logW = self._zv_nodes(cache["N_hat"])
         cache["Z_nodes"] = np.asarray(Z_nodes, float)
         cache["logW"] = np.asarray(logW, float)
         cache["logW"] = cache["logW"] - logsumexp(cache["logW"], axis=0, keepdims=True)
 
         return cache
         
+
+
+    def _zv_nodes(self, N_hat):
+        """Z_v quadrature nodes (K, bins) and normalized log-weights for per-bin counts N_hat.
+
+        'nearest': skew-t nodes from the calibration file nearest to self.zv_label (original behaviour).
+        'smooth' : nodes from the smoothed calibration table at self.zv_label, linear in log10 N between
+                   table points (the table is fixed per cluster, so free-R200 proposals only interpolate).
+        """
+        N_hat = np.asarray(N_hat, float).reshape(-1)
+        if getattr(self, 'zv_interp', 'nearest') != 'smooth':
+            Z, logW = self.escape_modeler.Zv_quantile_nodes(N_hat, self.bins, self.zv_label)
+            logW = np.asarray(logW, float)
+            return np.asarray(Z, float), logW - logsumexp(logW, axis=0, keepdims=True)
+        g = self._zv_logN
+        x = np.clip(np.log10(np.maximum(N_hat, 1e-300)), g[0], g[-1])
+        i = np.clip(np.searchsorted(g, x) - 1, 0, len(g) - 2)
+        t = ((x - g[i]) / (g[i + 1] - g[i]))[:, None]
+        j = np.arange(len(N_hat))
+        Z = ((1.0 - t) * self._zv_tab[i, :, j] + t * self._zv_tab[i + 1, :, j]).T
+        return np.maximum(Z, 1.0), self._zv_logW
 
     def lnprior(self, omega):
         """Log prior for the mass parameters.
@@ -1578,9 +1664,7 @@ class MCMCMassEstimator:
             Z_nodes = cache["Z_nodes"]
             logW = cache["logW"]
         else:
-            Z_nodes, logW = self.escape_modeler.Zv_quantile_nodes(N_hat, self.bins, qH2)
-            Z_nodes = np.asarray(Z_nodes, float)
-            logW = logW - logsumexp(logW, axis=0, keepdims=True)
+            Z_nodes, logW = self._zv_nodes(N_hat)
 
         mu_kj = y_th[None, :] / Z_nodes
         ymodel = mu_kj
@@ -1730,6 +1814,194 @@ class MCMCMassEstimator:
             # restore original center so fit() does not mess with the estimator
             self.R200_estimate = original_R200_estimate
 
+# ============================================================
+#  Shared helpers for the cosmology estimators
+# ============================================================
+
+# Sampled-parameter order for each background model. This must match the tuple
+# order that q_z_function / H_z_function / D_A / rho_crit_z expect for that case;
+# little h is always the last entry.
+
+
+# ----------------------------------------------------------------------------- smoothed Z_v calibration (Nov 7 2026)
+# Each AGAMA calibration file (label Q_cal) is fitted independently, so at fixed N the Z_v quantile nodes jitter from
+# file to file about a smooth trend (~0.1% at N ~ 20, several per cent with outlier files at N ~ 5). zv_interp='smooth'
+# replaces the interpolation between the two bracketing files by a robust (Tukey biweight) cubic in Q_cal^(1/3), fitted
+# separately for Q_cal <= 0 and Q_cal >= 0 (the trend has a kink at Q_cal = 0, where r_eq goes to infinity), node by
+# node at each cluster's N. No new calibration runs are involved.
+def robust_polyfit(X, Y, n_iter=8, c=4.685):
+    """Column-wise Tukey-biweight least squares: X (n, p) design matrix, Y (n, m) -> coefficients (p, m)."""
+    W = np.ones_like(Y)
+    for _ in range(n_iter):
+        A = np.einsum('nc,np,nq->cpq', W, X, X)
+        b = np.einsum('nc,np,nc->cp', W, X, Y)
+        C = np.linalg.solve(A, b[..., None])[..., 0].T
+        R = Y - X @ C
+        s = 1.4826 * np.median(np.abs(R), axis=0) + 1e-12
+        u = R / (c * s)
+        W = np.where(np.abs(u) < 1, (1 - u ** 2) ** 2, 0.0)
+    return C
+
+
+def zv_smooth_fit(grid, Z_files, deg=3):
+    """Smooth quantile nodes Z_files (n_files, ...) across the calibration labels grid (see the note above)."""
+    grid = np.asarray(grid, float)
+    Z = np.asarray(Z_files, float)
+    x = np.cbrt(grid)
+    out = dict(deg=deg, shape=Z.shape[1:], lo=float(grid.min()), hi=float(grid.max()))
+    for side, m in (('neg', grid <= 0), ('pos', grid >= 0)):
+        if m.sum() > deg + 2:
+            out[side] = robust_polyfit(np.vander(x[m], deg + 1), Z[m].reshape(int(m.sum()), -1))
+    return out
+
+
+def zv_smooth_eval(fit, label):
+    lab = float(np.clip(label, fit['lo'], fit['hi']))
+    C = fit['neg'] if (lab <= 0 or 'pos' not in fit) else fit['pos']
+    Z = (np.vander(np.array([np.cbrt(lab)]), fit['deg'] + 1) @ C).reshape(fit['shape'])
+    return np.maximum(Z, 1.0 + 1e-9)
+
+
+# Smoothed Z_v calibration table for the mass pipeline (Nov 9 2026).
+# The cosmology estimator smooths the quadrature nodes across the calibration files at each cluster's fixed N_hat.
+# With free R200 the mass pipeline changes N_hat at every proposal, so here the smoothing is done once on a grid of
+# per-bin counts: for each N on ZV_CUBE_LOGN and each calibration file, build the K nodes in every bin, then fit the
+# same robust cubic in cbrt(label) (zv_smooth_fit). Each cluster evaluates the fit at its own label once (an
+# (nN, K, bins) table) and interpolates linearly in log10 N per proposal. Built once per (calibration, bins, K) and
+# cached on disk in ZV_CUBE_DIR.
+ZV_CUBE_LOGN = np.linspace(np.log10(2.0), np.log10(2000.0), 101)
+ZV_CUBE_DIR = None   # where the smoothed Z_v tables are cached; None = <calibration directory>/zv_cube_cache
+_ZV_CUBES = {}
+
+
+def zv_smooth_cube(escape_modeler, bins, K=64, deg=3, logN=None, use_disk=True, verbose=True):
+    """Smoothed Z_v calibration as a function of (label, N, bin): returns dict(fit, logN, logW, grid, ...).
+
+    zv_smooth_eval(cube['fit'], label) gives the (len(logN), K, bins) node table at one label.
+    """
+    import hashlib
+    em = escape_modeler
+    logN = ZV_CUBE_LOGN if logN is None else np.asarray(logN, float)
+    if not hasattr(em, '_qH2_grid'):
+        em._init_qH2_grid()
+    grid = np.sort(np.asarray(em._qH2_grid, float))
+    files = [em._qH2_files[float(g)] for g in grid]
+    sig = repr((os.path.basename(os.path.normpath(str(em.path_to_calibration))),
+                [(os.path.basename(f), hashlib.md5(open(f, 'rb').read()).hexdigest()) for f in files],
+                int(bins), int(K), int(deg), np.round(logN, 6).tolist()))
+    key = hashlib.md5(sig.encode()).hexdigest()[:12]
+    if key in _ZV_CUBES:
+        return _ZV_CUBES[key]
+    cache_dir = ZV_CUBE_DIR or os.path.join(str(em.path_to_calibration), 'zv_cube_cache')
+    path = os.path.join(cache_dir, f'zv_cube_b{int(bins)}_K{int(K)}_{key}.pkl')
+    if use_disk and os.path.exists(path):
+        with open(path, 'rb') as f:
+            _ZV_CUBES[key] = pickle.load(f)
+        return _ZV_CUBES[key]
+    if verbose:
+        print(f'Building the smoothed Z_v table ({len(grid)} calibration files x {len(logN)} N values, '
+              f'bins={bins}, K={K}); done once, cached in {cache_dir}')
+    Zf = np.empty((len(grid), len(logN), int(K), int(bins)))
+    for a, g in enumerate(grid):
+        for b, n in enumerate(10.0 ** logN):
+            Z, logW = em.Zv_quantile_nodes(np.full(int(bins), n), int(bins), float(g), K=int(K))
+            Zf[a, b] = Z
+    logW = np.asarray(logW, float)
+    cube = dict(fit=zv_smooth_fit(grid, Zf, deg), logN=np.asarray(logN, float),
+                logW=logW - logsumexp(logW, axis=0, keepdims=True), grid=grid, bins=int(bins), K=int(K), key=key)
+    if use_disk:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = path + f'.tmp{os.getpid()}'
+        with open(tmp, 'wb') as f:
+            pickle.dump(cube, f)
+        os.replace(tmp, path)
+    _ZV_CUBES[key] = cube
+    return cube
+
+
+# emcee + multiprocessing: give each worker one long-lived copy of the estimator
+# at start-up, instead of re-pickling the estimator (and all its caches) with every
+# batch of walkers. This is also what lets the Z_v memo persist inside workers.
+
+
+# ============================================================
+#  CosmologyEstimator_qH2
+# ============================================================
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def zv_label_from_q(q, z_cal=0.01, h_cal=1.0, n=400):
+    """Map q(z) to the label of the AGAMA calibration file with the same q.
+
+    The files are labelled by Q = q(z_cal) E^2(z_cal) for flat LCDM at z_cal=0.01, h=1.
+    """
+    om = np.linspace(0.0, 1.0, n)
+    qs = np.array([q_z_function(z_cal, [o, h_cal], 'FlatLambdaCDM') for o in om])
+    Qs = np.array([q_z_function(z_cal, [o, h_cal], 'FlatLambdaCDM')
+                   * (H_z_function(z_cal, [o, h_cal], 'FlatLambdaCDM').value / (100 * h_cal)) ** 2
+                   for o in om])
+    return np.interp(q, qs, Qs)
+
+
+    
+# ---------------------------------------------------------------- estimator
+    
+    
+    
+def _resolve_valid_initial_center(
+    cluster_positional_data, galaxy_positional_data,
+    R200_estimate,
+    coremin_cut, cut, bins,
+    cosmo_params, cosmo_name, DirectDataPass,
+    NON_INC, smooth,
+    dlog10M_trials=(0.0, -0.05, 0.05, -0.1, 0.1, -0.15, 0.15, -0.2, 0.2, -0.3, 0.3),
+    N_min=5,
+    N_max=320,
+):
+    """
+    Try the supplied center first, then nearby log-mass nudges, and return
+    the first center that passes preflight validation.
+
+    Returns
+    -------
+    info : dict
+        {"ok", "log10M_center", "R200_center", "dlog10M_used", "reason"}
+    """
+    if R200_estimate is None:
+        return {"ok": True, "log10M_center": None, "R200_center": None,
+                "dlog10M_used": None, "reason": None}
+
+    z = float(cluster_positional_data[2])
+    rho_c = rho_crit_z(z, cosmo_params, cosmo_name).to(u.Msun / u.Mpc**3).value
+
+    M200_center = (4.0 * np.pi / 3.0) * 200.0 * rho_c * (float(R200_estimate) ** 3)
+    log10M_center = np.log10(M200_center)
+
+    last_reason = None
+    for dlog10M in dlog10M_trials:
+        log10M_try = log10M_center + float(dlog10M)
+        R200_try = (3.0 * (10.0 ** log10M_try) / (200.0 * 4.0 * np.pi * rho_c)) ** (1.0 / 3.0)
+
+        try:
+            preflight_validate_or_raise(
+                cluster_positional_data, galaxy_positional_data,
+                R200_try, coremin_cut, cut, bins,
+                cosmo_params, cosmo_name, DirectDataPass,
+                N_min=N_min, N_max=N_max,
+                NON_INC=NON_INC, smooth=smooth,
+            )
+            return {"ok": True,
+                    "log10M_center": float(log10M_try),
+                    "R200_center": float(R200_try),
+                    "dlog10M_used": float(dlog10M),
+                    "reason": None}
+        except InvalidSampleError as e:
+            last_reason = str(e)
+
+    return {"ok": False, "log10M_center": None, "R200_center": None,
+            "dlog10M_used": None, "reason": last_reason}
 
 def mass_estimation_preprocessing(
     cluster_positional_data, galaxy_positional_data,
@@ -1868,12 +2140,12 @@ def mass_estimation_preprocessing(
     ...     R200_prop=1.8, R200_estimate=1.8,
     ...     coremin_cut=0.44, cut=4500, bins=10,
     ...     cosmo_params=[0.3, 0.7], cosmo_name="FlatLambdaCDM",
-    ...     DirectDataPass=False, NON_INC=True, smooth=False
+    ...     DirectDataPass=False, NON_INC=False, smooth=False
     ... )
     >>> galaxy_r, galaxy_v, N_hat, r_edge, theta_edge, v_edge, cl_z, r_int, v_int = out
     """
     #change here
-    min_r, max_r = 0.2,1.0
+    min_r, max_r = EDGE_RANGE   # (Nov 23 2026) radial range of the edges in R200: module setting, 0.2-1 by default
     Nbin, gap = 20, 600  # shifting-gapper params
     N_min, N_max = 5, 320
 
@@ -1933,7 +2205,6 @@ def mass_estimation_preprocessing(
         if not converged:
             raise ValueError(f"Cluster re-centering not converged: last shift = {frac:.3%} of θ_200 "
                              f"({dtheta:.3e} vs θ_200={theta200:.3e}). Either proceed with caution, increase N_iterations in iterate_center_N_times,  or increase frac_tol threshold criterion in recenter_convergence_test.")
-
 
 
     if DirectDataPass:
@@ -2051,7 +2322,8 @@ def get_velocity_dispersion_data(
         r_proj, v_los
     ) = data_handler.iterate_center_N_times(
         gal_ras, gal_decs, gal_zs, cl_ra, cl_dec, cl_z,
-        R200_prop, R200_estimate, min_r, max_r, cut, cosmo_params, cosmo_name
+        R200_prop, R200_estimate, min_r, max_r, cut, cosmo_params, cosmo_name,
+        N_iterations=50,  # 20 was too few: A2033 needs ~25 steps at its Evrard aperture (Nov 24 2026)
     )
 
     cl_z = gal_zs_news[-1]
@@ -2123,7 +2395,7 @@ def preflight_validate_or_raise(
     cosmo_params, cosmo_name, DirectDataPass,
     #change here
     min_r=0.2, max_r=1.0,
-    N_min=5, N_max=320,NON_INC=True, smooth=False):
+    N_min=5, N_max=320,NON_INC=False, smooth=False):
 
     """Run a lightweight preprocessing pass and raise if the sample is unusable.
 
@@ -2184,1012 +2456,7 @@ def preflight_validate_or_raise(
         galaxy_r=galaxy_r, galaxy_v=galaxy_v,
         vesc_data_r=vesc_data_r, vesc_data=vesc_data)
 
-def run_mcmc_mass_estimation(
-    escape_modeler,
-    cluster_positional_data,
-    galaxy_positional_data,
-    coremin_cut,
-    cut,
-    bins,
-    M200_estimate,
-    log10M200_min,
-    log10M200_max,
-    cosmo_params,
-    cosmo_name,
-    DirectDataPass,
-    vesc_error_floor,
-    nwalkers=100,
-    nsteps=1000,
-    n_processes=None,
-    progress=True,
-    fix_R200=False,
-    NON_INC=True,
-    smooth=False
-):
-    """
-    Run the single-cluster `emcee` sampler for `log10(M200/Msun)` using the escape-edge likelihood.
-
-    This function is the computational core of the *mass-only* inference problem:
-    given a cluster galaxy catalog, it preprocesses the data (unless already projected),
-    measures the escape edge, and samples the posterior of the cluster mass.
-
-    Workflow
-    --------
-    1. (Optional) **Preflight validation** via :func:`preflight_validate_or_raise` to
-       ensure the catalog is usable (enough tracers, valid N_hat range, non-empty edge).
-    2. Construct :class:`MCMCMassEstimator`, which encapsulates the prior, likelihood,
-       and the Z_v marginalization machinery.
-    3. Initialize walkers uniformly in `[log10M200_min, log10M200_max]`.
-    4. Run an `emcee.EnsembleSampler` in parallel using a multiprocessing pool.
-    5. Discard a default burn-in fraction (currently 20%) and return flattened samples
-       with basic summary statistics.
-
-    Z_v treatment
-    -------------
-    The likelihood used by :class:`MCMCMassEstimator` maps the theoretical edge through
-    the Z_v suppression and, in this updated pipeline, *marginalizes over* Z_v using a
-    skew‑t calibration. The calibration coordinate uses `N_hat` (per-bin counts) and
-    `qH2` (cosmology dependence) rather than an explicit mass dependence.
-
-    Parameters
-    ----------
-    escape_modeler : EscapeVelocityModeling
-        Provider of the theoretical escape curve and calibrated Z_v model.
-
-    cluster_positional_data, galaxy_positional_data : see :func:`MassEstimator_main`
-        Cluster metadata and galaxy catalog.
-
-    coremin_cut, cut, bins : float, float, int
-        Preprocessing/interloper/edge settings passed to
-        :func:`mass_estimation_preprocessing`.
-
-    M200_estimate : float
-        Initial estimate of `log10(M200/Msun)` used to obtain an initial `R200` for
-        preprocessing (unless `fix_R200=True`).
-
-    log10M200_min, log10M200_max : float
-        Prior bounds for the mass parameter sampled by `emcee`.
-
-    cosmo_params, cosmo_name : see :func:`MassEstimator_main`
-        Cosmology used for distances and critical density.
-
-    DirectDataPass : bool
-        If True, treat `galaxy_positional_data` as already in projected phase-space units.
-
-    vesc_error_floor : float
-        Error floor (km/s) used in the per-bin edge likelihood.
-
-    nwalkers : int, default=100
-        Number of `emcee` walkers.
-
-    nsteps : int, default=1000
-        Steps per walker.
-
-    n_processes : int or None, default=None
-        Worker processes for the multiprocessing pool.
-
-    progress : bool, default=True
-        Show an `emcee` progress bar.
-
-    fix_R200 : bool, default=False
-        If True, keep `R200` fixed at the preprocessing value during likelihood evaluation.
-
-    NON_INC : bool, default=True
-        Enforce non-increasing edges during edge extraction.
-
-    smooth : bool, default=False
-        Enable optional bin-to-bin smoothing in edge extraction / Z_v smoothing hooks.
-
-    Returns
-    -------
-    results : dict
-        On success, returns:
-          - `median`, `one_sig_down`, `one_sig_up` for `log10(M200/Msun)`
-          - `samples` flattened posterior samples (shape `(Nsamp,)`)
-          - `acceptance` mean acceptance fraction
-
-        On failure (invalid sample), returns:
-          - `status` = `"invalid"`
-          - `reason` describing the failure
-          - NaN summaries.
-
-    Notes
-    -----
-    This function intentionally returns a compact results dictionary suitable for
-    batching. If you need richer diagnostics (e.g., raw chains, per-bin residuals,
-    edge arrays), use :class:`MCMCMassEstimator` directly or instrument the code
-    around :func:`mass_estimation_preprocessing`.
-    """
-    # Make sure we are in range of data, otherwise abort MCMC early
-    cl_z = cluster_positional_data[2]
-    rho_c = rho_crit_z(cl_z, cosmo_params, cosmo_name).to(u.Msun/u.Mpc**3).value
-
-    if M200_estimate is not None:
-        # Fiducial WL-based R200
-        R200_estimate = (3.0 * (10 ** M200_estimate) / (200.0 * 4.0 * np.pi * rho_c))**(1.0/3.0)
-
-        # Preflight around the WL mass in case the exact radius is slightly unlucky
-        dlog10M_trials = [0.0, -0.05, 0.05, -0.1, 0.1, -0.15, 0.15, -0.2, 0.2, -0.3, 0.3]
-
-        preflight_ok = False
-        preflight_reason = None
-        R200_preflight_used = None
-        M200_preflight_used = None
-
-        for dlog10M in dlog10M_trials:
-            M200_try = M200_estimate + dlog10M
-            R200_try = (3.0 * (10 ** M200_try) / (200.0 * 4.0 * np.pi * rho_c))**(1.0/3.0)
-
-            try:
-                _pre = preflight_validate_or_raise(
-                    cluster_positional_data, galaxy_positional_data,
-                    R200_try,
-                    coremin_cut, cut, bins,
-                    cosmo_params, cosmo_name, DirectDataPass,
-                    NON_INC=NON_INC, smooth=smooth
-                )
-                preflight_ok = True
-                R200_preflight_used = R200_try
-                M200_preflight_used = M200_try
-                break
-
-            except InvalidSampleError as e:
-                preflight_reason = str(e)
-
-        if not preflight_ok:
-            return {
-                "status": "invalid",
-                "reason": preflight_reason,
-                "median": np.nan,
-                "one_sig_down": np.nan,
-                "one_sig_up": np.nan,
-            }
-        R200_estimate = float(R200_preflight_used)
-        M200_estimate_preflight = float(M200_preflight_used)
-
-    else:
-        R200_estimate = None
-        R200_preflight_used = None
-        M200_estimate_preflight = None
-
-
-    estimator = MCMCMassEstimator(
-        escape_modeler, cluster_positional_data, galaxy_positional_data,
-        coremin_cut, cut, bins, R200_estimate, log10M200_min, log10M200_max,
-        cosmo_params, cosmo_name, DirectDataPass, vesc_error_floor,
-        fix_R200=fix_R200, NON_INC=NON_INC, smooth=smooth
-    )
-
-
-    # Initialize walker positions uniformly across the prior
-    p0   = np.transpose([np.random.uniform(log10M200_min, log10M200_max, size=nwalkers)])
-
-    # Set up multiprocessing pool for parallel likelihood evaluations
-    pool = Pool(processes=n_processes)
-
-    try:
-        # Initialize and run sampler
-        ndim    = 1
-        sampler = emcee.EnsembleSampler(nwalkers, ndim, estimator.lnprob, pool=pool)
-        sampler.run_mcmc(p0, nsteps, progress=progress)
-
-        burn = nsteps // 5
-        thin = 1
-        # --- Extract aligned posterior samples ---
-        chain = sampler.get_chain(discard=burn, thin=thin, flat=True)       # (Nsamps, ndim)
-        logp  = sampler.get_log_prob(discard=burn, thin=thin, flat=True)    # (Nsamps,)
-        mask  = np.isfinite(logp)
-        chain = chain[mask, :]
-        logp  = logp[mask]
-
-        if chain.size == 0:
-            raise RuntimeError("No valid samples after burn-in/thinning; increase nsteps or check likelihood.")
-
-        # If you only need log10 M200 (assumed column 0)
-        samples = chain[:, 0]
-
-        # --- Quick diagnostics & plot ---
-        acc = np.mean(sampler.acceptance_fraction)
-        med = np.median(samples)
-        lo, hi = np.percentile(samples, [16, 84])
-
-        print(f"mean acceptance: {acc:.3f}")
-        print(f"log10 M200 = {med:.3f} (+{hi - med:.3f} / -{med - lo:.3f}) dex")
-
-        plt.figure()
-        plt.hist(samples, bins=20, density=True)
-        plt.xlabel(r'Posterior $\log_{10} M_{200}/M_\odot$')
-        plt.xlim(np.min(samples),np.max(samples))
-        #plt.axvline(x=M200_estimate,c='r')
-        plt.tight_layout()
-        plt.show()
-
-        # Central 68% interval
-        one_sig_down, median, one_sig_up = np.quantile(samples, [0.158655, 0.5, 0.841345])
-
-
-        print(
-            'Escape Velocity Mass Estimate:',
-            np.round(median, 2),
-            '+', np.round(one_sig_up - median, 2),
-            '-', np.round(median - one_sig_down, 2)
-        )
-
-        results = {
-            "status": "ok",
-            'median': median,
-            'one_sig_up': one_sig_up,
-            'one_sig_down': one_sig_down,
-            'samples': samples,
-            'acceptance': acc,
-            # Store the exact aperture used by the likelihood/cache.
-            # Post-processing must use this same value; recomputing from the
-            # WL mass or posterior median can move galaxies across bin edges
-            # and re-trigger rare low-N failures.
-            'R200_preprocessing_used': (
-                float(estimator.R200_estimate)
-                if getattr(estimator, 'R200_estimate', None) is not None else None
-            ),
-            'R200_preflight_used': (
-                float(R200_preflight_used)
-                if R200_preflight_used is not None else None
-            ),
-            'log10M200_preflight_used': (
-                float(M200_estimate_preflight)
-                if M200_estimate_preflight is not None else None
-            ),
-            'preflight_dlog10M_used': (
-                float(M200_estimate_preflight - M200_estimate)
-                if (M200_estimate is not None and M200_estimate_preflight is not None) else None
-            ),
-            'N_hat_preprocessing_used': (
-                np.asarray(estimator._cache['N_hat'], float).copy()
-                if hasattr(estimator, '_cache') and 'N_hat' in estimator._cache else None
-            ),
-        }
-
-        return results
-
-    finally:
-        pool.close()
-        pool.join()
-
-
-
-def mass_estimation_post_processing(
-    escape_modeler,
-    results,
-    cluster_positional_data,
-    galaxy_positional_data,
-    M200_estimate,
-    coremin_cut,
-    cut,
-    bins,
-    cosmo_params,
-    cosmo_name,
-    fix_R200,
-    DirectDataPass,
-    vesc_error_floor,
-    cluster_name,
-    savefig_path=None,
-    save_format="pdf",
-    NON_INC=True,
-    smooth=False
-):
-    """
-    Post-process and visualize the output of :func:`run_mcmc_mass_estimation`.
-
-    This routine converts the raw sampling output into the summary products you
-    typically want to report or inspect:
-
-    - posterior summaries (median and central credible interval),
-    - diagnostics for acceptance and chain quality,
-    - phase-space plots with the measured edge and theory curves,
-    - optional mixture-model summaries for multi-modal posteriors.
-
-    The function is designed to be called by :func:`MassEstimator_main` after a
-    successful sampling run.
-
-    Parameters
-    ----------
-    escape_modeler : EscapeVelocityModeling
-        Theory + Z_v calibration provider (used to compute theory edges for plotting
-        and to summarize the implied Z_v distribution at the inferred mass).
-
-    results : dict
-        Output from :func:`run_mcmc_mass_estimation`. Must contain `samples` and
-        the summary keys, unless `results["status"] == "invalid"`.
-
-    cluster_positional_data, galaxy_positional_data : see :func:`MassEstimator_main`
-        Inputs used for preprocessing and diagnostic plotting.
-
-    M200_estimate : float
-        The initial (log10) mass estimate used for reference curves/annotations.
-
-    coremin_cut, cut, bins, cosmo_params, cosmo_name, fix_R200, DirectDataPass
-        Processing and modeling settings that must match those used during sampling.
-
-    vesc_error_floor : float
-        The assumed per-bin error floor (km/s) used to draw error bars on the edge.
-
-    cluster_name : str
-        Plot label and figure naming stem.
-
-    savefig_path : str or None, default=None
-        Directory to write figures. If None, figures are not written.
-
-    save_format : str, default="pdf"
-        Output file extension used when saving figures.
-
-    NON_INC : bool, default=True
-        If True, enforce the same non-increasing edge assumption in the plotted edge logic.
-
-    smooth : bool, default=False
-        Passed through to the edge extraction/plotting helpers to keep visualization
-        consistent with the inference configuration.
-
-    Returns
-    -------
-    None
-        This routine primarily has side effects (plots, printed summaries). Any values
-        needed downstream should be taken from `results`.
-
-    Notes
-    -----
-    - This function does **not** rerun inference; it only summarizes and visualizes.
-    - If you want to change burn-in/thinning choices or compute additional posterior
-      diagnostics, do that using the raw `samples` in `results` (or extend this routine).
-    """
-
-
-    def _mixture_summary(v_theory_vec, N_hat, qH2, escape_modeler, *, predictive=False, sigma=None, rng=None):
-        """Summarize a 1D sample distribution with a simple Gaussian-mixture heuristic.
-
-        Parameters
-        ----------
-        x : ndarray
-            1D samples.
-
-        Returns
-        -------
-        dict
-            Mixture summary statistics (modes, weights, and credible intervals).
-        """
-        v_theory_vec = np.asarray(v_theory_vec, float).ravel()
-        N_hat = np.asarray(N_hat, float).ravel()
-        nb = v_theory_vec.size
-
-        # Get Z_v quadrature nodes and weights (same as likelihood)
-        Z_nodes, logW = escape_modeler.Zv_quantile_nodes(N_hat, nb, qH2)
-        Z_nodes = np.asarray(Z_nodes, float)  # shape: (K, nb)
-
-        #Smooth Zv for visual purposes
-        for k in range(Z_nodes.shape[0]):
-            Z_nodes[k, :] = ClusterDataHandler._smooth_anchor_monotonic(
-                Z_nodes[k, :]
-            )
-
-        # Normalize weights
-        logW = logW - logsumexp(logW, axis=0, keepdims=True)
-        W = np.exp(logW)  # shape: (K, 1) or (K, nb)
-
-        # Suppressed theory at each node: shape (K, nb)
-        Y = v_theory_vec[None, :] / Z_nodes
-
-        # Optionally add measurement noise for predictive band
-        if predictive:
-            if sigma is None:
-                raise ValueError("sigma must be provided when predictive=True")
-            sig = np.asarray(sigma, float).ravel()[None, :]  # broadcast to (1, nb)
-            if rng is None:
-                Y = Y + np.random.normal(0.0, sig, size=Y.shape)
-            else:
-                Y = Y + rng.normal(0.0, sig, size=Y.shape)
-
-        # Weighted summary per bin
-        # W is (K, 1) or (K, nb), Y is (K, nb)
-        if W.shape[1] == 1:
-            W_broadcast = W
-        else:
-            W_broadcast = W
-
-        y_mean = np.sum(W_broadcast * Y, axis=0)  # weighted mean
-
-        y_p16 = np.zeros(nb)
-        y_p84 = np.zeros(nb)
-
-        for j in range(nb):
-            w_j = W[:, 0] if W.shape[1] == 1 else W[:, j]
-            y_j = Y[:, j]
-
-            # Sort by y value
-            idx = np.argsort(y_j)
-            y_sorted = y_j[idx]
-            w_sorted = w_j[idx]
-
-            # Cumulative weights
-            cum_w = np.cumsum(w_sorted)
-            cum_w /= cum_w[-1]  # normalize to [0, 1]
-
-            # Interpolate to find percentiles
-            y_p16[j] = np.interp(0.16, cum_w, y_sorted)
-            y_p84[j] = np.interp(0.84, cum_w, y_sorted)
-
-        return y_mean, y_p16, y_p84
-
-
-    log10M_med = float(results['median'])
-    log10M_lo  = float(results['one_sig_down'])
-    log10M_hi  = float(results['one_sig_up'])
-    M200_med   = 10.0**log10M_med
-    M200_lo    = 10.0**log10M_lo
-    M200_hi    = 10.0**log10M_hi
-
-    cl_z = float(cluster_positional_data[2])
-    rho  = rho_crit_z(cl_z, cosmo_params, cosmo_name).to(u.Msun/u.Mpc**3).value
-
-    if M200_estimate is not None:
-        R200_estimate_phys = (3.0 * (10**M200_estimate) / (200.0 * 4.0 * np.pi * rho))**(1.0/3.0)
-    else:
-        R200_estimate_phys = None
-
-    # Pick the same R200/aperture used by the likelihood whenever it is available.
-    # This is essential for fix_R200=True: recomputing from the WL mass or posterior
-    # median can move one or two galaxies across bin edges and make post-processing
-    # fail even though the actual MCMC run was valid.
-    R200_from_results = results.get('R200_preprocessing_used', None)
-
-    if fix_R200 and (R200_from_results is not None) and np.isfinite(float(R200_from_results)):
-        R200_med = float(R200_from_results)
-        R200_estimate_for_preprocessing = R200_med
-    else:
-        if fix_R200:
-            R200_unperturbed = R200_estimate_phys
-        else:
-            R200_unperturbed = (3.0 * M200_med / (200.0 * 4.0 * np.pi * rho))**(1.0/3.0)
-
-        # Resolve to a valid (possibly slightly perturbed) center so that
-        # preprocessing has adequate per-bin sampling. Without this, the
-        # unperturbed mass can leave N_hat below the Z_v calibration floor
-        # and mass_estimation_preprocessing raises.
-        info = _resolve_valid_initial_center(
-            cluster_positional_data, galaxy_positional_data,
-            R200_unperturbed,
-            coremin_cut, cut, bins,
-            cosmo_params, cosmo_name, DirectDataPass,
-            NON_INC, smooth,
-            dlog10M_trials=(0.0, -0.05, 0.05, -0.1, 0.1, -0.15, 0.15, -0.2, 0.2, -0.3, 0.3),
-            N_min=5, N_max=320,
-        )
-        if not info["ok"]:
-            raise InvalidSampleError(
-                f"[post] Could not resolve a valid center for post-processing: {info['reason']}"
-            )
-
-        R200_med = (
-            float(info["R200_center"]) if info["R200_center"] is not None else R200_unperturbed
-        )
-        R200_estimate_for_preprocessing = R200_med if fix_R200 else R200_estimate_phys
-
-    (
-        galaxy_r, galaxy_v, N_hat,
-        vesc_data_r, vesc_data_theta, vesc_data, cl_z,
-        galaxy_r_with_interlopers, galaxy_v_with_interlopers
-    ) = mass_estimation_preprocessing(
-        cluster_positional_data, galaxy_positional_data,
-        R200_med, R200_estimate_for_preprocessing, coremin_cut, cut, bins,
-        cosmo_params, cosmo_name, DirectDataPass, NON_INC, smooth,
-        validate_N=True
-    )
-
-    vesc_data_err = np.full(int(bins), float(vesc_error_floor), dtype=float)
-
-    r_over_R = (np.asarray(vesc_data_r, float) / float(R200_med)).reshape(-1)  # r/R200
-
-    z_use = np.repeat(cl_z, 1)
-    _, v_med = escape_modeler.v_esc_den_M200(vesc_data_theta, z_use, np.repeat(M200_med, 1), cosmo_params, cosmo_name)
-    _, v_lo  = escape_modeler.v_esc_den_M200(vesc_data_theta, z_use, np.repeat(M200_lo, 1),  cosmo_params, cosmo_name)
-    _, v_hi  = escape_modeler.v_esc_den_M200(vesc_data_theta, z_use, np.repeat(M200_hi, 1),  cosmo_params, cosmo_name)
-    v_med = np.asarray(v_med[0], float)
-    v_lo  = np.asarray(v_lo[0],  float)
-    v_hi  = np.asarray(v_hi[0],  float)
-
-    qH2 = (
-        q_z_function(z=cl_z, cosmo_params=cosmo_params, case=cosmo_name)
-        * (H_z_function(z=cl_z, cosmo_params=cosmo_params, case=cosmo_name).value ** 2)
-    ) / ((cosmo_params[1] * 100) ** 2)
-    y_mean, y_p16, y_p84 = _mixture_summary(v_med, N_hat, qH2, escape_modeler, predictive=False)
-
-    fig, ax = plt.subplots(figsize=(10, 10))
-    ax.set_title(cluster_name, fontsize=40)
-
-    # Phase-space points
-    ax.scatter(np.asarray(galaxy_r, float) / float(R200_med),
-               np.asarray(galaxy_v, float), c='black', s=10, alpha=0.8)
-    ax.scatter(np.asarray(galaxy_r_with_interlopers, float) / float(R200_med),
-               np.asarray(galaxy_v_with_interlopers, float), c='r', s=10, alpha=0.8)
-    # Data edge + red band = *measurement-only* (no Zv in data term)
-    vesc_data = np.asarray(vesc_data, float).reshape(-1)
-    ax.plot(r_over_R,  vesc_data, c='black', lw=1.6, label='Edge')
-    ax.plot(r_over_R, -vesc_data, c='black', lw=1.6)
-    ax.fill_between(r_over_R,  vesc_data - vesc_data_err,  vesc_data + vesc_data_err,
-                    color='r', alpha=0.30, zorder=0)
-    ax.fill_between(r_over_R, -vesc_data - vesc_data_err, -vesc_data + vesc_data_err,
-                    color='r', alpha=0.30, zorder=0)
-
-    # Model: mixture mean (blue line) + Zv-only 68% band (blue fill), mirrored
-    ax.plot(r_over_R,  y_mean, color='b', lw=2.0, label='Dynamical Fit')
-    ax.plot(r_over_R, -y_mean, color='b', lw=2.0)
-    ax.fill_between(r_over_R,  y_p16,  y_p84,  color='b', alpha=0.25, zorder=0)
-    ax.fill_between(r_over_R, -y_p84, -y_p16, color='b', alpha=0.25, zorder=0)
-
-
-    ax.set_xlabel(r'$r_{\perp}/r_{200}$', size=40)
-    ax.set_ylabel(r'$v_{\rm los}\,[\mathrm{km\,s^{-1}}]$', size=40)
-    ax.legend(loc='upper right')
-    ax.set_ylim(-4500, 4500)
-    #change here
-    ax.set_xlim(0.19,1.01)
-
-    if savefig_path is not None:
-        outdir = Path(savefig_path)
-        outdir.mkdir(parents=True, exist_ok=True)
-        ext = "pdf" if save_format.lower() == "pdf" else "png"
-        outfile = outdir / f"{cluster_name}.{ext}"
-        fig.savefig(outfile, format=ext, dpi=300 if ext == "png" else None)
-        print(f"\n[post] Saved figure to: {outfile}")
-
-    plt.show()
-    plt.close(fig)
-
 
     
 
-def MassEstimator(
-    path_to_Zv_calibration,
-    cluster_positional_data,
-    galaxy_positional_data,
-    cluster_name,
-    M200_estimate=None,
-    cosmo_params=[0.3, 0.7],
-    cosmo_name='FlatLambdaCDM',
-    DirectDataPass=False,
-    fix_R200=True,
-    vesc_error_floor=30,
-    nwalkers=100,
-    nsteps=1000,
-    n_processes=None,
-    coremin_cut=0.44,
-    cut=4500,
-    bins=5,
-    show_plots=True,
-    savefig_path=None,
-    save_format="pdf",
-    NON_INC=True,
-    smooth=False,
-    log10M200_min = None,
-    log10M200_max = None
-):
-    """
-    Run the full escape-velocity (escape-edge) mass-estimation pipeline for a single cluster
-    for a known M200.
-
-    Parameters
-    ----------
-    path_to_Zv_calibration : str
-        Path to the directory containing Z_v calibration products used by
-        :class:`EscapeVelocityModeling`. This updated pipeline expects a skew‑t
-        calibration in which the fitted parameters are functions of `(N_hat, bin, qH2)`.
-
-    cluster_positional_data : tuple of (float, float, float)
-        Cluster sky position and redshift, `(cl_ra_deg, cl_dec_deg, cl_z)`, where
-        RA/Dec are in decimal degrees and `cl_z` is dimensionless.
-
-    galaxy_positional_data : array-like
-        Galaxy catalog. Behavior depends on `DirectDataPass`:
-
-        - If `DirectDataPass=False` (default), provide an array of shape `(N, 3)` with
-          columns `[RA_deg, DEC_deg, z]` (decimal degrees, dimensionless redshift).
-        - If `DirectDataPass=True`, provide already-projected phase-space quantities in
-          the format expected by :func:`mass_estimation_preprocessing` (typically an
-          array with columns `(r_proj_Mpc, v_los_kms)` plus any optional bookkeeping).
-
-    cluster_name : str
-        Label used in plots and saved figure names (e.g., `"A1689"`).
-
-    M200_estimate : float
-        Initial mass estimate **in log10 space**, i.e. `log10(M200/Msun)`. This is used
-        to set prior bounds if `log10M200_min/max` are not provided, and (optionally)
-        to define the initial `R200` used during preprocessing when `fix_R200=False`.
-
-    cosmo_params : sequence
-        Cosmological parameters consistent with `cosmo_name`. This is used for distance
-        conversions (projection) and for computing `rho_crit(z)` when mapping mass↔R200.
-
-    cosmo_name : str
-        Name of the cosmology model (e.g., `"FlatLambdaCDM"`, `"wCDM"`, etc.) consistent
-        with the helper functions in this module.
-
-    DirectDataPass : bool, default=False
-        If True, skip sky-coordinate projection and assume `galaxy_positional_data` is
-        already in projected phase-space units.
-
-    fix_R200 : bool, default=False
-        If True, keep `R200` fixed to the value implied by `M200_estimate` during the
-        likelihood evaluation. If False, `R200` is recomputed for each proposed mass.
-
-    vesc_error_floor : float, default=30
-        Floor for per-bin uncertainties (km/s) used in the edge likelihood. This sets a
-        minimum vertical error bar to mimic los velocity errors.
-
-    nwalkers : int, default=100
-        Number of walkers in the `emcee` ensemble sampler. For a 1D mass inference,
-        typical values of 50–200 are common.
-
-    nsteps : int, default=1000
-        Number of steps per walker.
-
-    n_processes : int or None, default=None
-        Number of worker processes for parallel likelihood evaluations. If None, uses
-        `os.cpu_count()`.
-
-    coremin_cut : float, default=0.44
-        Core exclusion factor (in units of `R200`) used in shifting-gapper interloper
-        rejection. Galaxies with `r < coremin_cut * R200` are protected from aggressive
-        clipping (prevents over-cleaning the core).
-
-    cut : float, default=4500
-        Absolute LOS velocity cut (km/s) applied when building phase-space and measuring
-        edges.
-
-    bins : int, default=10
-        Number of radial bins used to extract the edge. **Do not change** this unless
-        the Z_v calibration was generated for the same binning choice.
-
-    show_plots : bool, default=True
-        If True, create diagnostic plots (phase-space + edge + posterior summary).
-
-    savefig_path : str or None, default=None
-        Directory where plots are saved. If None, figures are not written to disk.
-
-    save_format : str, default="pdf"
-        File extension used when saving plots (e.g., `"pdf"`, `"png"`).
-
-    NONC_INC : bool, default=True
-        If True, enforce non-increasing edges
-
-    smooth : bool, default=False
-        If True, apply the optional smoothing logic in the edge extraction stage
-        (and/or Z_v bin-to-bin smoothing where enabled).
-
-    log10M200_min, log10M200_max : float or None, default=None
-        Prior bounds for `log10(M200/Msun)`. If both are None, bounds are set to
-        `M200_estimate ± 1 dex`.
-
-    Returns
-    -------
-    results : dict
-        Dictionary containing posterior samples and summaries. On success, keys include
-        (at minimum):
-
-        - `median` : float
-            Posterior median of `log10(M200/Msun)`.
-        - `one_sig_down`, `one_sig_up` : float
-            16th and 84th percentiles of `log10(M200/Msun)`.
-        - `samples` : ndarray
-            Flattened posterior samples (shape `(Nsamp,)`).
-        - `acceptance` : float
-            Mean `emcee` acceptance fraction.
-
-        If preprocessing fails validation, returns `{"status": "invalid", "reason": ...}`
-        with NaN summaries.
-
-    Notes
-    -----
-    - This pipeline version replaces the skew‑normal Z_v model with a **skew‑t** model.
-    - Z_v is treated as a **nuisance** quantity and is typically **marginalized out**
-      (instead of drawing a single Z_v realization per likelihood evaluation).
-    - The Z_v calibration uses `qH2 = q(z) * H(z)^2` (or its fixed-cosmology equivalent)
-      as the cosmology-dependent coordinate, rather than redshift alone.
-
-    Examples
-    --------
-    Run a single cluster from a raw (RA, Dec, z) galaxy catalog:
-
-    >>> model_path = "/path/to/Zv_calibration/"
-    >>> cl = (197.872, 26.560, 0.183)  # (RA_deg, Dec_deg, z)
-    >>> gal = np.loadtxt("cluster_members.txt")  # shape (N, 3): RA, Dec, z
-    >>> cosmo_params = [0.3, 0.7]  # (Omega_m, h) for FlatLambdaCDM (example)
-    >>> results = MassEstimator_main(
-    ...     model_path, cl, gal, "A1689",
-    ...     M200_estimate=15.0,  # log10(M200/Msun)
-    ...     cosmo_params=cosmo_params, cosmo_name="FlatLambdaCDM",
-    ...     bins=10, nwalkers=150, nsteps=2000, show_plots=True
-    ... )
-    """
-    modeler = EscapeVelocityModeling(path_to_calibration=path_to_Zv_calibration)
-
-    if n_processes is None:
-        n_processes = os.cpu_count()
-
-    # If prior bounds not explicitly provided, center them on M200_estimate ± 1 dex
-    if M200_estimate is not None:
-        log10M200_min = M200_estimate - 1.0
-        log10M200_max = M200_estimate + 1.0
-
-    results = run_mcmc_mass_estimation(
-        modeler, cluster_positional_data, galaxy_positional_data,
-        coremin_cut, cut, bins, M200_estimate, log10M200_min, log10M200_max,
-        cosmo_params, cosmo_name, DirectDataPass,vesc_error_floor,
-        nwalkers=nwalkers, nsteps=nsteps, n_processes=n_processes, progress=True, fix_R200=fix_R200,NON_INC=NON_INC,smooth=smooth
-    )
-
-    # Generate diagnostic plots if the run succeeded
-    if (results.get("status") != "invalid") and show_plots:
-
-        mass_estimation_post_processing(
-            modeler, results, cluster_positional_data, galaxy_positional_data,
-            M200_estimate, coremin_cut, cut, bins, cosmo_params, cosmo_name,
-            fix_R200, DirectDataPass, vesc_error_floor, cluster_name,
-            savefig_path=savefig_path, save_format=save_format,
-            NON_INC=NON_INC
-        )
-
-
-
-    return results    
     
-
-def MassEstimator_two_stage(
-    path_to_Zv_calibration,
-    cluster_positional_data,
-    galaxy_positional_data,
-    cluster_name,
-    M200_estimate=None,
-    cosmo_params=[0.3, 0.7],
-    cosmo_name='FlatLambdaCDM',
-    DirectDataPass=False,
-    fix_R200=False,
-    vesc_error_floor=30,
-    nwalkers_pilot=128,
-    nsteps_pilot=500,
-    nwalkers_data=128,
-    nsteps_data=1000,
-    n_processes=None,
-    coremin_cut=0.44,
-    cut=4500,
-    bins=5,
-    show_plots=True,
-    savefig_path=None,
-    save_format="pdf",
-    NON_INC=True,
-    smooth=False,
-    log10M200_min=13,
-    log10M200_max=17,
-):
-    """Two-stage mass estimator with automatic R200 refinement.
-    
-    This is the user-facing entry point for obtaining a dynamical mass estimate
-    from a galaxy phase-space diagram using the escape-velocity method. The routine
-    ties together four conceptual stages:
-
-    1. **Calibration + theory setup**
-       Loads the Z_v calibration (skew‑t model) and provides the theoretical escape
-       profile for a Dehnen potential matched to an NFW halo (via a mass–concentration
-       relation).
-
-    2. **Data preprocessing**
-       Converts an input galaxy catalog into projected phase-space coordinates,
-       iteratively recenters the cluster, applies line-of-sight velocity cuts, and
-       removes interlopers using a shifting-gapper approach.
-
-    3. **Edge extraction**
-       Measures the escape-velocity edge in `bins` radial bins. In this updated pipeline,
-       the edge routine records the **exact radial location** of the edge galaxy in each
-       bin (rather than using bin centers), and defines the Z_v calibration coordinate
-       using the **per-bin** tracer counts N_hat.
-
-    4. **Bayesian inference**
-       Runs an `emcee` ensemble sampler for the posterior of `log10(M200/Msun)`.
-       The likelihood compares the measured edge to the theoretical edge mapped through
-       the Z_v suppression. By default, Z_v is **marginalized out** using deterministic
-       quadrature nodes/weights from the calibrated skew‑t distribution. Optional
-       smoothing can be applied to Z_v across bins, and (elsewhere in the codebase)
-       Student‑t likelihoods can be used to reduce sensitivity to outlier bins.
-
-    If `show_plots=True`, the routine also produces the standard diagnostic phase-space
-    plot and optional posterior summaries (and can save them to disk).
-
-
-    Runs a **pilot** MCMC to identify the dominant posterior mode(s) in
-    ``log10(M200/Msun)``, then uses the pilot mode as a fixed ``R200`` seed for a
-    longer **data** MCMC with a tighter prior bracket. This two-stage design
-    reduces sensitivity to a poorly specified initial ``M200_estimate`` and avoids
-    costly exploration of prior regions far from the data-preferred mass.
-
-    Parameters
-    ----------
-    path_to_Zv_calibration : str
-        Path to the Z_v calibration directory. Passed to :func:`MassEstimator_main`.
-    cluster_positional_data, galaxy_positional_data, cluster_name :
-        As in :func:`MassEstimator_main`.
-    M200_estimate : float or None
-        Initial mass guess (log10 Msun). If provided, overrides the default prior
-        bounds ``log10M200_min/max`` with ``M200_estimate ± 1 dex``.
-    nwalkers_pilot, nsteps_pilot : int
-        Walker count and step count for the pilot run.
-    nwalkers_data, nsteps_data : int
-        Walker count and step count for the final data run.
-    All other parameters are forwarded to :func:`MassEstimator_main`.
-
-    Returns
-    -------
-    results : dict
-        Results dictionary from the final data-run :func:`MassEstimator_main` call.
-        If the pilot run fails, returns the (invalid) pilot results dict.
-
-    Notes
-    -----
-    The mode detection uses a KDE with ``find_peaks`` to identify distinct posterior
-    modes. If a weak-lensing mass ``M200_estimate`` is supplied, it is used as a
-    tiebreak when two modes are comparably populated.
-    """
-    # Override prior bounds with a more well-informed range if M200_estimate is given
-    if M200_estimate is not None:
-        log10M200_min = M200_estimate - 1
-        log10M200_max = M200_estimate + 1
-        
-    #print(M200_estimate, log10M200_min, log10M200_max)
-    def mode_basins(samples, prominence=0.03, grid=4096):
-        x = np.asarray(samples, float)
-        x = x[np.isfinite(x)]
-        lo, hi = np.percentile(x, [0.1, 99.9])
-        xs = np.linspace(lo, hi, grid)
-        kde = gaussian_kde(x)
-        dens = kde(xs)
-
-        peaks, props = find_peaks(dens, prominence=prominence * dens.max())
-        # Unimodal posterior: return a single basin covering the full domain
-        if len(peaks) <= 1:
-            return [dict(Lb=-np.inf, Ub=np.inf, peak=float(xs[np.argmax(dens)]),
-                         frac=1.0, unimodal=True)]
-
-        # Identify trough positions between consecutive peaks
-        troughs = []
-        for i in range(len(peaks) - 1):
-            a, b = peaks[i], peaks[i + 1]
-            troughs.append(a + np.argmin(dens[a:b + 1]))
-        troughs  = np.array(troughs, int)
-        trough_x = xs[troughs]
-
-        bounds = np.concatenate(([-np.inf], trough_x, [np.inf]))
-        basins = []
-        for i in range(len(peaks)):
-            Lb, Ub = bounds[i], bounds[i+1]
-            mask = (x > Lb) & (x <= Ub)
-            frac = mask.mean()
-            # basin peak location from KDE peak index
-            peak = float(xs[peaks[i]])
-            basins.append(dict(Lb=float(Lb), Ub=float(Ub), peak=peak, frac=float(frac), unimodal=False))
-        return basins
-
-    def basin_interval(x, Lb, Ub, mass=0.985, pad_frac=0.10):
-        m = (x > Lb) & (x <= Ub)
-        xb = x[m]
-        qL, qU = np.quantile(xb, [(1-mass)/2, 1-(1-mass)/2])
-        w = (qU - qL)
-        return float(qL - pad_frac*w), float(qU + pad_frac*w), float(m.mean())
-
-    def choose_basin(cands, Mwl=None, sig_wl=0.2, ratio_thresh=1.5, min_frac=0.10):
-        # Drop basins with population fraction below min_frac
-        cands = [c for c in cands if c["frac"] >= min_frac]
-        if len(cands) == 0:
-            # Fallback: if every candidate was dropped, restore the largest-fraction basin
-            cands = sorted(cands, key=lambda c: c["frac"], reverse=True)
-
-        ranked = sorted(cands, key=lambda c: c["frac"], reverse=True)
-        if len(ranked) == 1:
-            return ranked[0], {"reason":"unimodal_or_filtered"}
-
-        f1, f2 = ranked[0]["frac"], ranked[1]["frac"]
-        if (Mwl is None) or (f2 <= 0) or (f1/f2 >= ratio_thresh):
-            return ranked[0], {"reason":"escape_mass_dominant"}
-
-        d = [abs(c["peak"] - Mwl)/max(sig_wl, 1e-6) for c in ranked]
-        return ranked[int(np.argmin(d))], {"reason":"wl_tiebreak"}
-
-    
-    
-    # ----- Stage 1: pilot run -----
-    print("Running pilot MCMC...")
-    results = MassEstimator(
-    path_to_Zv_calibration,
-    cluster_positional_data,
-    galaxy_positional_data,
-    cluster_name,
-    M200_estimate,
-    cosmo_params,
-    cosmo_name,
-    DirectDataPass=DirectDataPass,
-    fix_R200=fix_R200,
-    vesc_error_floor=vesc_error_floor,
-    nwalkers=nwalkers_pilot,
-    nsteps=nsteps_pilot,
-    n_processes=n_processes,
-    coremin_cut=coremin_cut,
-    cut=cut,
-    bins=bins,
-    show_plots=False if fix_R200==False else True,
-    savefig_path=savefig_path,
-    save_format=save_format,
-    NON_INC=NON_INC,
-    smooth=smooth,
-    log10M200_min = log10M200_min,
-    log10M200_max = log10M200_max)
-
-    #If M200 is provided and fix_R200 is false, then the pilot run is the full run
-    if (M200_estimate is not None) and (fix_R200==True):
-        return results
-
-    #If M200 is not provided and fix_R200 is True, you cannot perform a run since you are fixing to an unknown mass
-    elif (M200_estimate is None) and (fix_R200==True):
-        raise ValueError("You cannot perform a run if you are fixing to an unknown R200")
-    
-    #If we don't fix R200, we then perform stage 2 inference
-    if results['status']!='invalid':
-
-        posterior_samples=results['samples']
-        x = posterior_samples
-
-        basins = mode_basins(x, prominence=0.005, grid=4096)
-
-        # compute candidate (L,U) for each basin
-        cands = []
-        for b in basins:
-            Lb, Ub = b["Lb"], b["Ub"]
-            L, U, frac = basin_interval(x, Lb, Ub)
-            cands.append({**b, "L": L, "U": U, "frac": frac})
-
-
-        # tie-break only
-        chosen, why = choose_basin(cands, M200_estimate, ratio_thresh=1.5)
-        L, U = chosen["L"], chosen["U"]
-        #print("Mode choice:", why, "interval:", L, U, "peak:", chosen["peak"], "frac:", chosen["frac"])
-        print('Densest peak estimate:', chosen["peak"])
-        print('Reason:', why)
-
-
-        # ----- Stage 2: full data run (fixed R200 from pilot) -----
-        print("Running main MCMC...")
-        results = MassEstimator(
-        path_to_Zv_calibration,
-        cluster_positional_data,
-        galaxy_positional_data,
-        cluster_name,
-        chosen["peak"], #M200_estimate
-        cosmo_params,
-        cosmo_name,
-        DirectDataPass=DirectDataPass,
-        fix_R200=True,
-        vesc_error_floor=vesc_error_floor,
-        nwalkers=nwalkers_data,
-        nsteps=nsteps_data,
-        n_processes=n_processes,
-        coremin_cut=coremin_cut,
-        cut=cut,
-        bins=bins,
-        show_plots=show_plots,
-        savefig_path=savefig_path,
-        save_format=save_format,
-        NON_INC=NON_INC,
-        smooth=smooth,
-        log10M200_min = log10M200_min,
-        log10M200_max = log10M200_max)
-
-
-
-        return results
-
-    else:
-        # Pilot failed; return the invalid result dict so callers can handle gracefully
-        return results 
