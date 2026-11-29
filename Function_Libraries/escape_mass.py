@@ -29,16 +29,14 @@ import astropy.units as u
 
 import escape_theory_functions as ETF
 import escape_analysis_functions as EAF
-import edge_rules
 
 STEP = 0.004                   # grid step in log10 M200 [dex]
 _MODELERS = {}
 
 
-def configure(edge_rule='max', x_min=0.2, edge_range=(0.2, 1.0)):
-    """Set the module-level choices of the paper: edge rule, Dehnen fit range, Z_v lookup by q(z) on the smoothed
-    calibration, and the radial range of the edge bins (in units of r200)."""
-    edge_rules.patch_get_edge(edge_rule)
+def configure(x_min=0.2, edge_range=(0.2, 1.0)):
+    """Set the module-level choices of the paper: Dehnen fit range, Z_v lookup by q(z) on the smoothed calibration,
+    and the radial range of the edge bins (in units of r200)."""
     EAF.dehnen_nfwM200_errors = functools.partial(ETF.dehnen_nfwM200_errors, x_min=x_min)
     EAF.MASS_ZV_VARIABLE = 'q'
     EAF.MASS_ZV_INTERP = 'smooth'
@@ -110,7 +108,7 @@ def basins(x, lp, min_frac=0.10):
 
 def escape_mass(cluster_positional_data, galaxy_positional_data, path_to_Zv_calibration, cosmo_params,
                 cosmo_name='FlatLambdaCDM', M200_guess=14.8, coremin_cut=0.0, cut=4500.0, bins=5,
-                vesc_error_floor=30.0, mode='mix', R200=None, edge_rule='max', min_mode_fraction=0.10):
+                vesc_error_floor=30.0, mode='mix', R200=None, min_mode_fraction=0.10):
     """Escape-velocity M200 of one cluster.
 
     Parameters
@@ -126,8 +124,6 @@ def escape_mass(cluster_positional_data, galaxy_positional_data, path_to_Zv_cali
     bins : number of radial bins over 0.2-1 r200.
     vesc_error_floor : velocity error [km/s] added to each edge (30 km/s for HeCS-like redshifts).
     mode : 'mix' (free r200, the paper) or 'fixed' (bins fixed at R200 [Mpc], which must then be given).
-    edge_rule : 'max' (the paper: the fastest member; matches the calibration shipped here) or 'bag' (the
-        bootstrap-aggregated maximum, which needs a calibration built for it; not shipped).
 
     Returns
     -------
@@ -136,14 +132,14 @@ def escape_mass(cluster_positional_data, galaxy_positional_data, path_to_Zv_cali
     dominant mode, the edge data (N_hat per bin, edge speeds y_obs, edge angles theta), plus the inputs needed by
     plot_phase_space.
     """
-    configure(edge_rule)
+    configure()
     mod = modeler(path_to_Zv_calibration)
     cpd = tuple(float(v) for v in cluster_positional_data)
     gal = np.asarray(galaxy_positional_data, float)
     lo, hi = M200_guess - 1.0, M200_guess + 1.0
     base = dict(cluster_positional_data=cpd, cosmo_params=list(cosmo_params), cosmo_name=cosmo_name,
                 coremin_cut=coremin_cut, cut=cut, bins=bins, vesc_error_floor=vesc_error_floor, mode=mode,
-                edge_rule=edge_rule, path_to_Zv_calibration=str(path_to_Zv_calibration))
+                path_to_Zv_calibration=str(path_to_Zv_calibration))
     args = (cosmo_params, cosmo_name, False, vesc_error_floor)
 
     def estimator(R, a, b, fix):
@@ -221,7 +217,7 @@ def _wquant(vals, w, qs):
 def phase_space(res, galaxy_positional_data, R200=None, logM=None):
     """Members, interlopers, edges and the predicted edge (16/50/84% over Z_v) at mass logM (default: the median)
     for the phase space at R200 (default: the dominant mode's r200)."""
-    configure(res['edge_rule'])
+    configure()
     mod = modeler(res['path_to_Zv_calibration'])
     cpd, cp, cn = res['cluster_positional_data'], res['cosmo_params'], res['cosmo_name']
     R2 = R200 or res.get('R200_top') or res['R200_used']
@@ -257,7 +253,7 @@ def plot_phase_space(res, galaxy_positional_data, ax=None, title=None):
     for s in (1, -1):
         ax.fill_between(xe, s * P['pred'][:, 0], s * P['pred'][:, 2], color='C0', alpha=0.25, lw=0)
         ax.plot(xe, s * P['pred'][:, 1], color='C0', lw=1.2, label='predicted edge' if s == 1 else None)
-        ax.plot(xe, s * P['v_edge'], 'o', color='k', ms=4, label=('%s edge' % res['edge_rule']) if s == 1 else None)
+        ax.plot(xe, s * P['v_edge'], 'o', color='k', ms=4, label='edge (fastest member)' if s == 1 else None)
     for b in (0.2, 1.0):
         ax.axvline(b, color='0.85', lw=0.8)
     ax.set_xlim(0.1, 1.1)
